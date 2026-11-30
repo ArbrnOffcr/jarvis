@@ -7724,6 +7724,8 @@ window.jarvisKompakt = function (art, opt = {}) {
   st.setProperty("--k-notch", `${opt.notch || 0}px`);
   st.setProperty("--k-oben", `${opt.oben || 30}px`);
   if (art && !war) { KOMPAKT.reinVorher = body.classList.contains("rein"); if (!KOMPAKT.reinVorher) setRein(true, false); }
+  // Schwebender Kern zeigt immer den Kern (auch wenn sonst MOSAIK aktiv ist – dessen Bild ist nicht durchsichtig)
+  try { if (art === "kern") window.jarvis3d?.kernAus?.(false); else kernFuerAvatar(); } catch (e) {}
   if (!art && war) {
     if (!KOMPAKT.reinVorher) setRein(false, false);
     body.classList.remove("k-gross", "k-visuell"); KOMPAKT.gross = false; KOMPAKT.visuell = false; clearTimeout(KOMPAKT.timer);

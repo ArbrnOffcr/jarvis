@@ -2183,3 +2183,11 @@ body.kompakt > *:not(main):not(#modal):not(#toast):not(#k-anzeige):not(#k-orb){d
 body.kompakt main.grid > *:not(.center){display:none!important}
 body.kompakt main .center > *:not(.stage){display:none!important}
 body.kompakt .stage > *:not(#core):not(#core3d):not(#avatar-box):not(#state):not(#chat){display:none!important}
+/* Schwebender Kern: wirklich nur der Kern – keine Fläche, keine Kanten */
+body.kompakt::after{display:none!important}                       /* Tageszeit-Tönung (nachts dunkles Rechteck) */
+body.k-kern #avatar-box{display:none!important}                    /* MOSAIK zeichnet deckend – im Kern nicht verwenden */
+body.k-kern #core3d{opacity:1!important}
+body.k-kern #core,body.k-kern #core3d{
+  -webkit-mask-image:radial-gradient(circle closest-side at 50% 50%,#000 58%,rgba(0,0,0,.6) 76%,transparent 97%);
+          mask-image:radial-gradient(circle closest-side at 50% 50%,#000 58%,rgba(0,0,0,.6) 76%,transparent 97%)}
+body.k-kern .chat.ruhig,body.k-kern:not(.k-gross) .chat{visibility:hidden}

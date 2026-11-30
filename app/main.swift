@@ -127,6 +127,7 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         web.uiDelegate = self
         web.navigationDelegate = self
         web.setValue(false, forKey: "drawsBackground")
+        web.underPageBackgroundColor = .clear                      // Kompaktansicht: nichts außer dem Kern sichtbar
 
         window = JarvisFenster(contentRect: NSRect(x: 0, y: 0, width: 1500, height: 920),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
