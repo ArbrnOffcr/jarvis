@@ -12,12 +12,24 @@ ENV = {"anthropic": "ANTHROPIC_API_KEY", "elevenlabs": "ELEVENLABS_API_KEY",
        "serper": "SERPER_API_KEY"}
 
 
+GESPERRT: dict[str, str] = {}      # Name → Fehlermeldung, wenn der Schlüsselbund das Lesen verweigert hat
+
+
 def get_secret(name: str) -> str | None:
     try:
         value = keyring.get_password(SERVICE, name)
-    except Exception:
+        GESPERRT.pop(name, None)
+    except Exception as e:             # z. B. Schlüsselbund gesperrt oder Zugriff abgelehnt – NICHT dasselbe wie „fehlt“
+        GESPERRT[name] = f"{type(e).__name__}: {e}"[:200]
         value = None
     return value or os.environ.get(ENV.get(name, ""))
+
+
+def secret_status(name: str) -> str:
+    """'ok' (vorhanden), 'fehlt' (nie gespeichert/gelöscht) oder 'gesperrt' (Schlüsselbund verweigert das Lesen)."""
+    if get_secret(name):
+        return "ok"
+    return "gesperrt" if name in GESPERRT else "fehlt"
 
 
 def set_secret(name: str, value: str) -> None:

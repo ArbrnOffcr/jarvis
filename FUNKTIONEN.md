@@ -1,6 +1,6 @@
 # JARVIS – Funktionsliste
 
-Stand: 15.11.2026 · Version 0.42.0
+Stand: 30.11.2026 · Version 0.44.0
 Diese Liste wird bei jeder Änderung an JARVIS mitgepflegt. JARVIS liest sie selbst, wenn du ihn fragst: „Was kannst du?“
 
 Bedeutung der Zeichen:
@@ -27,6 +27,8 @@ Bedeutung der Zeichen:
 | Schnelle Spracherkennung: kurze Sätze (bis 28 s) werden in einem einzigen Durchgang erkannt statt in bis zu sieben; das Modell bleibt geladen und wird ohne Netzabfrage gestartet | ✅ | nur Mac; klappt der schnelle Weg nicht, nimmt JARVIS von selbst den bisherigen (steht im Protokoll: weg, schnellweg_fehler) |
 | Schnelleres Satzende: JARVIS wertet 0,55 s nach deinem letzten Wort aus (vorher länger) | ⚙️ | Schneidet er dich ab: Einstellungen-Datei voice.json → satzende_s (z. B. 0,8), vorab_pause_s |
 | Statuszeile sagt, was gerade passiert, mit laufender Uhr: ERKENNE SPRACHE → DENKT → FÜHRE AUS · Werkzeug → DATENSCHUTZ · LOKALE KURZFASSUNG → WERTET ERGEBNISSE AUS → SPRICHT; „BEREIT“ erscheint erst, wenn die Anfrage wirklich fertig ist; bei unverständlichem Ton „NICHT VERSTANDEN“ | ✅ | |
+| Keine hängenden Anfragen: Der Kern meldet sofort „VERSTANDEN · DENKT“ und gibt alle 5 s ein Lebenszeichen; bleibt es 20 s aus, bricht die Oberfläche ab und sagt es („KEINE RÜCKMELDUNG“). Eine neue Spracheingabe während einer laufenden Antwort gilt sofort (vorher wurde sie geparkt und blieb bei „ERKENNE SPRACHE“ stehen); nach einem Abbruch oder Neuverbinden ist JARVIS sofort wieder frei | ✅ | |
+| Feste Netz-Grenzen für Claude: Verbindungsaufbau höchstens 6 s, eine Wiederholung statt zwei, Modellliste aus dem Zwischenspeicher, wenn das Netz hakt – bei schlechtem Internet klare Meldung nach Sekunden statt Warten über Minuten | ✅ | |
 | Zeitbilanz unter jeder Antwort: vom Satzende bis zur Antwort, Erkennung, erstes Wort, erster Ton, Modell, Werkzeuge (mit Dauer je Werkzeug), gesamt; über deinem Satz „GESPROCHEN · ERKANNT IN x S“ | ✅ | |
 | Reaktionszeit auswerten: typische und langsame Zeiten für Spracherkennung, erstes Wort und Werkzeuge aus dem lokalen Protokoll | ✅ | `jarvis reaktionszeit [Tage]` – nur Zeiten, keine Inhalte |
 | Archivsuche misst sich selbst: Dauer je Abschnitt (Name, Stichwort, Einbetten, Vektoren, Steckbriefe) steht im Protokoll | ✅ | Anzeige in `jarvis reaktionszeit` |
@@ -35,6 +37,7 @@ Bedeutung der Zeichen:
 | Wochenplan fragt Kalender, Erinnerungen, Fristen, Excel, Post und Kontakte gleichzeitig ab statt nacheinander | ✅ | Dauer je Quelle in `jarvis reaktionszeit` |
 | Deutsch und Englisch (Antwort in der Sprache der Frage) | ✅ | |
 | Eigene Mac-App mit Dauer-Mikrofon, Fenster frei verschiebbar | ✅ | `jarvis app` |
+| Kompaktansicht – JARVIS läuft klein neben deiner Arbeit, liegt über allen Fenstern und Schreibtischen und nimmt anderen Programmen nie den Fokus. Zwei Varianten, wählbar in den Einstellungen: **Schwebender Kern** (kleiner animierter Kern, frei verschiebbar, Position wird gemerkt; beim Antworten öffnet sich darunter eine Karte) oder **Insel oben** (schwarze Leiste an der Notch, ohne Notch oben mittig; Kugel links, Status rechts, wächst beim Antworten nach unten) | ✅ | ⚙ Einstellungen → Allgemein → Darstellung „Kompaktansicht“; umschalten mit ⌃⌥K oder Menü Darstellung; Klick auf Kern/Insel oder ⌃⌥J überall = zuhören, Doppelklick = großes Fenster, Rechtsklick = Menü; will JARVIS etwas zeigen (Tabelle, Bild, Karte, Auto), erscheint „Im großen Fenster ansehen“; nach dem Update einmal `jarvis app` |
 | Reduzierte Ansicht (nur Kern und Untertitel) und Dashboard-Ansicht | ✅ | Untertitel scrollbar |
 | Stilwelt MOSAIK: abstraktes, frontales Gesicht mit dunklen Augenhöhlen, flacher Nase und flachem Mund, eingebettet in einen feinen Kachelteppich in Plexus-Farben, der kräftig wie eine zähe Masse wabert (treibende Wölbungen ohne Vorzugsrichtung, echte Tiefe, im Gesicht gedämpft); das Gesicht folgt ganz leicht der Maus; bei Bildern, Videos und Dokumenten bleibt MOSAIK erhalten (Gesicht gedämpft dahinter, kein Wechsel zum Kern) | ✅ | STIL-Knopf oder „Zeig dich als MOSAIK“; am Mac ca. 40.000 Kacheln |
 | MOSAIK lebt: dezente Mimik, Mund passend zu Stimme und Lauten – auch bei reinen Textantworten liest er stumm mit; Zuhören färbt das Gesicht Plexus-Grün; Nachdenken zeigt gedämpfte Datenströme wie bei Plexus, die seitlich um den Kopf schwingen und oben hinter der Stirn – im Gehirn – verlöschen (nie über dem Gesicht) – je Quelle in eigener, zurückhaltender Farbe | ✅ | Mimik aus neun Posen (ChatGPT), neu aufbereiten: werkzeuge/mosaik/aufbereiten.py |
@@ -199,6 +202,7 @@ Bedeutung der Zeichen:
 | Funktion | Stand | Hinweis |
 |---|---|---|
 | Status: Akku, Reichweite, Laden (Leistung, Ladeende, Limit, Ladeplan), Klima innen/außen, Standort, verriegelt | ⚙️ | Einmalige Einrichtung unter ⚙ Einstellungen → Verbindungen → Tesla (offizielle Fleet API, eigener Zugang) |
+| Tesla je Mac: Ist Tesla auf einem anderen Mac eingerichtet, sagt JARVIS das ausdrücklich („auf MacBook Air eingerichtet, nicht auf diesem Mac“) und zeigt es in den Einstellungen; verweigert der Schlüsselbund den Zugriff, meldet er das statt „nicht eingerichtet“ | ✅ | gemeinsam gespeichert wird nur, auf welchem Mac Tesla läuft – nie Zugangsdaten |
 | Grafische Ansicht mit Bild des eigenen Autos, animiertem Akku, Ladeanzeige und Klima; Modell, Ausstattung (z. B. Long Range) und Baujahr automatisch | ✅ | „Zeig mir mein Auto“, „Wie voll ist der Akku?“ |
 | Eigenes Foto des Autos verwenden – Hintergrund wird auf dem Mac automatisch entfernt | ✅ | Knopf „Bild ändern“ im Fahrzeugfenster; Freistellen ab macOS 14 |
 | Klimatisierung ein/aus, Wunschtemperatur | ⚙️ | per Sprache oder Knopf; braucht den virtuellen Schlüssel im Auto |

@@ -37,7 +37,10 @@ class ClaudeProvider(Provider):
         # Verbindungen lange offen halten: spart den TLS-Aufbau (100–300 ms) vor jeder Antwort
         http = anthropic.DefaultHttpxClient(limits=httpx.Limits(max_keepalive_connections=4,
                                                                 keepalive_expiry=300))
-        self.client = anthropic.Anthropic(api_key=api_key, http_client=http) if api_key else None
+        # Feste Grenzen: bei schlechtem Netz lieber nach Sekunden klar melden als minutenlang hängen
+        # (Standard der Bibliothek wären 10 Minuten und zwei Wiederholungen)
+        self.client = (anthropic.Anthropic(api_key=api_key, http_client=http, max_retries=1,
+                                           timeout=anthropic.Timeout(120.0, connect=6.0)) if api_key else None)
         self._models: list[str] | None = None
         self.recherche = recherche or {}
         self.ort = ort
@@ -64,10 +67,22 @@ class ClaudeProvider(Provider):
         if self._models is None:
             if not self.client:
                 raise ProviderError("Kein Anthropic API-Key – bitte 'jarvis setup'")
+            from atlas.paths import LOCAL_DIR
+            ablage = LOCAL_DIR / "cache" / "claude_modelle.json"
             try:
-                self._models = [m.id for m in self.client.models.list(limit=100)]
+                self._models = [m.id for m in self.client.with_options(timeout=8, max_retries=0).models.list(limit=100)]
+                try:
+                    ablage.parent.mkdir(parents=True, exist_ok=True)
+                    ablage.write_text(__import__("json").dumps(self._models))
+                except OSError:
+                    pass
             except (anthropic.APIError, httpx.HTTPError) as e:
-                raise ProviderError(f"Claude nicht erreichbar: {e}") from e
+                try:                                  # Netz hakt: die zuletzt bekannte Modellliste genügt
+                    self._models = __import__("json").loads(ablage.read_text()) or None
+                except (OSError, ValueError):
+                    self._models = None
+                if not self._models:
+                    raise ProviderError(f"Claude nicht erreichbar – Internetverbindung prüfen ({type(e).__name__})") from e
         return self._models
 
     def resolve_model(self, alias: str | None = None) -> str:

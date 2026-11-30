@@ -310,7 +310,9 @@ let ws = null, retry = 1000;
 function connect() {
   ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws${TOKEN ? "?token=" + encodeURIComponent(TOKEN) : ""}`);
   ws.onopen = () => {
-    retry = 1000; setState("idle");
+    retry = 1000;
+    try { busy(false); current = null; BILANZ.phase = ""; BILANZ.phaseArt = ""; } catch (e) {}
+    setState("idle");
     if (document.hidden) try { ws.send(JSON.stringify({ type: "sichtbar", an: false })); } catch (e) {}
     try { versionZeigen(); } catch (e) {}
     api("/status").then((st) => {                 // neue Version eingespielt? Dann Oberfläche neu laden
@@ -812,7 +814,11 @@ function onAudioEvent(ev) {
     case "transcript":
       $("micbtn").classList.remove("busy"); V.hoert = false;
       BILANZ.sStt = ev.s_stt;
-      if (ev.text && $("send").disabled) { V.wartend = ev.text; V.turnLang = sprachVon(ev.text); ruhe(); }   // läuft noch: gleich danach
+      if (ev.text && $("send").disabled) {         // läuft noch: die neue Frage gilt sofort (der Kern bricht die alte ab)
+        try { ttsStop(); } catch (e) {}
+        busy(false); V.wartend = ""; V.turnLang = ev.lang === "en" && sprachVon(ev.text) === "en" ? "en" : "de";
+        sendText(ev.text, true);
+      }
       else if (ev.text) { V.turnLang = ev.lang === "en" && sprachVon(ev.text) === "en" ? "en" : "de"; sendText(ev.text, true); }
       else {                                       // nichts erkannt: sagen statt stumm auf BEREIT springen
         if ($("send").disabled) ruhe();
@@ -1022,6 +1028,10 @@ sendText = function (text, viaVoice = false) {
   V.ersterSatz = true; V.gesagt = false;
   if (!viaVoice) V.turnLang = sprachVon(text);
   if (V.turnSpeak) unlockAudio();
+  if (text && (!ws || ws.readyState !== 1)) {
+    setState("error", "KEINE VERBINDUNG ZUM KERN"); toast("Keine Verbindung zum JARVIS-Kern – bitte gleich noch einmal.");
+    return;
+  }
   if ((!text && !ANH.liste.length) || !ws || ws.readyState !== 1 || $("send").disabled) return;
   if (ANH.laedt) { toast("Dokument wird noch gelesen – einen Moment …"); return; }
   const anh = ANH.liste.splice(0); ANH.zeigen();
@@ -4118,7 +4128,11 @@ async function teslaVbAufbauen() {
   const s1 = !z.app, s2 = !s1 && !z.veroeffentlicht, s3 = !s1 && !s2 && !z.registriert, s4 = !s1 && !s2 && !s3 && !z.angemeldet,
     s5 = !s1 && !s2 && !s3 && !s4 && !z.virtueller_schluessel;
   const origin = z.origin || "https://<dein-github-name>.github.io";
-  const inhalt = `<p class="vb-hilfe">Offizielle Tesla-Schnittstelle (Fleet API) mit deinem eigenen Zugang. Für ein Auto deckt Teslas
+  const hinweisMac = z.schluesselbund === "gesperrt"
+    ? `<p class="vb-hilfe vb-warn">⚠ Der Schlüsselbund verweigert JARVIS gerade den Zugriff auf die Tesla-Daten – die Einrichtung ist nicht verloren. Mac entsperren bzw. die Abfrage „JARVIS möchte auf den Schlüsselbund zugreifen“ mit „Immer erlauben“ bestätigen und dieses Fenster neu öffnen.</p>`
+    : (!fertig && (z.andere_macs || []).length)
+    ? `<p class="vb-hilfe vb-warn">Tesla ist auf ${esc(z.andere_macs.join(", "))} eingerichtet, auf diesem Mac (${esc(z.dieser_mac || "")}) nicht. Jeder Mac hat eine eigene Tesla-Anmeldung; hier einrichten nur, wenn du das Auto auch von diesem Mac aus nutzen willst.</p>` : "";
+  const inhalt = `${hinweisMac}<p class="vb-hilfe">Offizielle Tesla-Schnittstelle (Fleet API) mit deinem eigenen Zugang. Für ein Auto deckt Teslas
       Monatsguthaben die Abrufe normalerweise ab. Steuerbar sind nur Klima und Laden – kein Entriegeln.</p>
     ${schritt(1, z.app, "Tesla-Entwickler-App anlegen", `<p class="vb-hilfe">Auf <a data-link="https://developer.tesla.com/">developer.tesla.com</a> mit deinem
       Tesla-Konto anmelden → „Create Application“. Eintragen:<br>· Allowed Origin: <code>${esc(origin)}</code><br>· Redirect URI: <code>${esc(z.redirect)}</code><br>
@@ -7635,7 +7649,8 @@ sendText = function (text, viaVoice = false) {
 const _handleZeit = handle;
 handle = function (ev) {
   if (ev.type === "phase") {                      // Zwischenstände des Kerns: Modell arbeitet / Datenschutz fasst lokal zusammen
-    if (ev.name === "schleier") { BILANZ.phase = "DATENSCHUTZ · LOKALE KURZFASSUNG"; BILANZ.phaseArt = "tool"; setState("tool", BILANZ.phase); }
+    if (ev.name === "angenommen") { BILANZ.phase = "VERSTANDEN · DENKT"; BILANZ.phaseArt = "think"; if (coreState !== "speak") setState("think", BILANZ.phase); }
+    else if (ev.name === "schleier") { BILANZ.phase = "DATENSCHUTZ · LOKALE KURZFASSUNG"; BILANZ.phaseArt = "tool"; setState("tool", BILANZ.phase); }
     else if (ev.name === "modell" && ev.schritt > 1) { BILANZ.phase = "WERTET ERGEBNISSE AUS"; BILANZ.phaseArt = "think"; if (coreState !== "speak") setState("think", BILANZ.phase); }
     return;
   }
@@ -7648,3 +7663,146 @@ handle = function (ev) {
   if (ev.type === "route") BILANZ.el = current;
   if (ev.type === "done") { BILANZ.done = ev; bilanzZeigen(); }
 };
+
+
+// =====================================================================
+//  WÄCHTER: Eine Anfrage darf nie unbemerkt hängen. Solange der Kern arbeitet, meldet er sich alle 5 s („puls“).
+//  Bleibt jedes Lebenszeichen 20 s aus, gilt die Anfrage als verloren: Oberfläche frei, klare Meldung.
+// =====================================================================
+const WACHE = { letzte: 0 };
+const _handleWache = handle;
+handle = function (ev) {
+  WACHE.letzte = performance.now();
+  if (ev.type === "puls") return;
+  _handleWache(ev);
+};
+const _sendWache = sendText;
+sendText = function (...a) { WACHE.letzte = performance.now(); return _sendWache(...a); };
+setInterval(() => {
+  if (!$("send").disabled || !WACHE.letzte) return;
+  if (coreState === "ask") { WACHE.letzte = performance.now(); return; }      // wartet auf deine Bestätigung
+  if (performance.now() - WACHE.letzte < 20000) return;
+  WACHE.letzte = 0;
+  try { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "stop" })); } catch (e) {}
+  busy(false); current = null; BILANZ.phase = ""; BILANZ.phaseArt = "";
+  setState("error", "KEINE RÜCKMELDUNG");
+  toast("Der Kern hat 20 Sekunden nicht reagiert – Anfrage abgebrochen. Bitte noch einmal.");
+  setTimeout(() => coreState === "error" && ruhe(), 5000);
+}, 2000);
+
+// =====================================================================
+//  KOMPAKTANSICHT (nur in der Mac-App): JARVIS läuft klein neben deiner Arbeit.
+//  „Schwebender Kern“: kleiner Kern, frei verschiebbar, darunter eine Karte, solange er antwortet.
+//  „Insel oben“: schwarze Leiste an der Notch (ohne Notch oben mittig), wächst beim Antworten nach unten.
+//  Die App schaltet um (⌃⌥K, Menü, Einstellungen); Klick auf Kern/Insel oder ⌃⌥J = zuhören.
+// =====================================================================
+const KOMPAKT = { art: "", reinVorher: false, timer: 0, gross: false, visuell: false, lvl: 0 };
+function appMeldung(o) { try { window.webkit.messageHandlers.jarvis.postMessage(o); return true; } catch (e) { return false; } }
+if (window.webkit?.messageHandlers?.jarvis) document.documentElement.classList.add("mac-app");
+
+function kompaktGroesse(gross, sofort = false) {
+  clearTimeout(KOMPAKT.timer);
+  if (!KOMPAKT.art) return;
+  const setzen = (g) => {
+    if (KOMPAKT.gross === g) return;
+    KOMPAKT.gross = g; body.classList.toggle("k-gross", g);
+    if (!g) { KOMPAKT.visuell = false; body.classList.remove("k-visuell"); }
+    appMeldung({ groesse: g ? "gross" : "klein" });
+  };
+  if (gross) setzen(true);
+  else KOMPAKT.timer = setTimeout(() => setzen(false), sofort ? 0 : 7000);   // Antwort noch kurz lesen lassen
+}
+
+window.jarvisKompakt = function (art, opt = {}) {
+  const war = KOMPAKT.art;
+  KOMPAKT.art = art || "";
+  document.documentElement.classList.toggle("kompakt", !!art);
+  body.classList.toggle("kompakt", !!art);
+  body.classList.toggle("k-kern", art === "kern");
+  body.classList.toggle("k-insel", art === "insel");
+  const st = document.documentElement.style;
+  st.setProperty("--k-notch", `${opt.notch || 0}px`);
+  st.setProperty("--k-oben", `${opt.oben || 30}px`);
+  if (art && !war) { KOMPAKT.reinVorher = body.classList.contains("rein"); if (!KOMPAKT.reinVorher) setRein(true, false); }
+  if (!art && war) {
+    if (!KOMPAKT.reinVorher) setRein(false, false);
+    body.classList.remove("k-gross", "k-visuell"); KOMPAKT.gross = false; KOMPAKT.visuell = false; clearTimeout(KOMPAKT.timer);
+  }
+  if (art) { KOMPAKT.gross = true; kompaktGroesse(false, true); }      // klein beginnen (meldet „klein“ an die App)
+  setTimeout(() => window.dispatchEvent(new Event("resize")), 60);     // Kern an die neue Fenstergröße anpassen
+  setTimeout(() => window.dispatchEvent(new Event("resize")), 400);
+};
+
+// Zuhören auf Klick/Taste – auch während JARVIS spricht (unterbricht ihn)
+window.jarvisZuhoeren = async function () {
+  try { unlockAudio(); } catch (e) {}
+  if (V.hoert && coreState === "listen") { gespraechAus(); return; }   // zweiter Klick: doch nicht
+  try { ttsStop(); } catch (e) {}
+  if (!(await micOpen()) || !(await openAudioWs())) { toast("Mikrofon nicht verfügbar"); return; }
+  V.dialog = true; V.hoert = true; chime(true);
+  awsSend({ ptt: "listen", sek: 8 }); setState("listen");
+};
+
+// Größe folgt dem Gespräch: beim Denken/Antworten/Rückfragen groß, danach wieder klein
+const _setStateKompakt = setState;
+setState = function (s, ...mehr) {
+  _setStateKompakt(s, ...mehr);
+  if (!KOMPAKT.art) return;
+  if (["think", "tool", "speak", "ask", "error"].includes(s)) kompaktGroesse(true);
+  else if (s === "idle" && !$("send").disabled && !play.running) kompaktGroesse(false);
+};
+
+// Will JARVIS etwas zeigen (Tabelle, Bild, Karte, Auto …), passt das nicht in die Kompaktansicht: Knopf anbieten
+const K_VISUELL = ["ansicht", "bild", "bilder", "karte", "route", "tesla", "ford", "youtube", "video", "skizze", "vortrag", "immobilien", "grundriss"];
+const kAnzeige = document.createElement("button");
+kAnzeige.type = "button"; kAnzeige.id = "k-anzeige"; kAnzeige.textContent = "▣ IM GROSSEN FENSTER ANSEHEN";
+kAnzeige.addEventListener("click", () => appMeldung({ ansicht: "voll" }));
+document.body.appendChild(kAnzeige);
+const _handleKompakt = handle;
+handle = function (ev) {
+  _handleKompakt(ev);
+  if (KOMPAKT.art && K_VISUELL.includes(ev.type)) {
+    KOMPAKT.visuell = true; body.classList.add("k-visuell"); kompaktGroesse(true);
+  }
+};
+
+// Insel: eigene kleine Kugel statt des 3D-Kerns (spart Grafikleistung, passt in 30 Pixel Höhe)
+const _setLevelKompakt = window.atlasCore.setLevel;
+window.atlasCore.setLevel = (v) => { KOMPAKT.lvl = v; _setLevelKompakt(v); };
+const kOrb = document.createElement("canvas");
+kOrb.id = "k-orb"; kOrb.width = kOrb.height = 64;
+document.body.appendChild(kOrb);
+let kOrbT = 0;
+(function kOrbMalen(t) {
+  requestAnimationFrame(kOrbMalen);
+  if (KOMPAKT.art !== "insel" || t - kOrbT < 33) return;            // nur in der Insel, ca. 30 Bilder/s
+  kOrbT = t;
+  const c = kOrb.getContext("2d"), m = 32;
+  c.clearRect(0, 0, 64, 64);
+  const farbe = { listen: "90,205,255", think: "130,170,255", tool: "255,190,90", speak: "70,235,255",
+    error: "255,95,95", ask: "255,205,80" }[coreState] || "70,150,220";
+  const schnell = coreState === "think" || coreState === "tool";
+  const puls = 0.5 + 0.5 * Math.sin(t / (schnell ? 170 : 750));
+  const r = 8 + 3 * puls * (coreState === "idle" ? 0.4 : 1) + 11 * Math.min(1, KOMPAKT.lvl || 0);
+  const g = c.createRadialGradient(m, m, 0, m, m, r * 2);
+  g.addColorStop(0, `rgba(${farbe},.95)`); g.addColorStop(0.45, `rgba(${farbe},.35)`); g.addColorStop(1, `rgba(${farbe},0)`);
+  c.fillStyle = g; c.beginPath(); c.arc(m, m, r * 2, 0, Math.PI * 2); c.fill();
+  const w = (t / (schnell ? 260 : 900)) % (Math.PI * 2);
+  c.strokeStyle = `rgba(${farbe},.75)`; c.lineWidth = 1.4;
+  c.beginPath(); c.arc(m, m, r + 5 + 2 * puls, w, w + 4.1); c.stroke();
+})(0);
+
+// Einstellungen → Darstellung
+function kompaktArtText() { return (window.JARVIS_APP?.kompaktArt || "kern") === "insel" ? "INSEL OBEN" : "SCHWEBENDER KERN"; }
+window.kompaktArtGeaendert = (a) => {
+  window.JARVIS_APP = { ...(window.JARVIS_APP || {}), kompaktArt: a };
+  const b = $("einst-kompakt-art"); if (b) b.textContent = kompaktArtText();
+};
+if ($("einst-kompakt-art")) {
+  $("einst-kompakt-art").textContent = kompaktArtText();
+  $("einst-kompakt-art").addEventListener("click", () => {
+    const neu = (window.JARVIS_APP?.kompaktArt || "kern") === "kern" ? "insel" : "kern";
+    window.kompaktArtGeaendert(neu); appMeldung({ kompaktArt: neu }); try { sfx("ok"); } catch (e) {}
+  });
+  $("einst-kompakt").addEventListener("click", () => { einstZu(); appMeldung({ ansicht: "kompakt" }); });
+}

@@ -38,7 +38,54 @@ final class JarvisFenster: NSWindow, NSServicesMenuRequestor {
     func readSelection(from pboard: NSPasteboard) -> Bool { empfang?(pboard) ?? false }
 }
 
-final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, NSMenuDelegate, CLLocationManagerDelegate {
+// ---------- Kompaktansicht: JARVIS klein neben der Arbeit ----------
+// Schwebendes Hilfsfenster: liegt über allen Fenstern und Schreibtischen, nimmt anderen Programmen aber nie den Fokus
+// (du tippst weiter, während JARVIS zuhört oder spricht).
+final class KompaktPanel: NSPanel {
+    override var canBecomeKey: Bool { true }          // nur für Klicks in die Antwortkarte (z. B. Bestätigung)
+    override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }   // auch an die Notch
+}
+
+// Griff über dem Kern bzw. der Insel: Klick = zuhören, Doppelklick = großes Fenster, Ziehen = verschieben (Kern),
+// Rechtsklick = Menü
+final class KompaktGriff: NSView {
+    weak var app: JarvisApp?
+    var ziehbar = true
+    private var startMaus = NSPoint.zero
+    private var startUrsprung = NSPoint.zero
+    private var gezogen = false
+    private var klick: DispatchWorkItem?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        startMaus = NSEvent.mouseLocation
+        startUrsprung = window?.frame.origin ?? .zero
+        gezogen = false
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard ziehbar, let w = window else { return }
+        let p = NSEvent.mouseLocation
+        let dx = p.x - startMaus.x, dy = p.y - startMaus.y
+        if !gezogen && abs(dx) + abs(dy) < 4 { return }
+        gezogen = true
+        w.setFrameOrigin(NSPoint(x: startUrsprung.x + dx, y: startUrsprung.y + dy))
+    }
+    override func mouseUp(with event: NSEvent) {
+        if gezogen { app?.kernAnkerMerken(); return }
+        klick?.cancel()
+        if event.clickCount >= 2 { app?.vollEin(); return }
+        let k = DispatchWorkItem { [weak self] in self?.app?.zuhoeren(nil) }
+        klick = k
+        DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: k)
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        if let m = app?.kompaktMenue() { NSMenu.popUpContextMenu(m, with: event, for: self) }
+    }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: ziehbar ? .openHand : .pointingHand) }
+}
+
+final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, NSMenuDelegate, CLLocationManagerDelegate,
+                       WKScriptMessageHandler {
     var importModus = 2
     let ortung = CLLocationManager()          // Standort für Wetter & Reiseziele (nur mit Erlaubnis)
     var ortTimer: Timer?                       // 1 = Kontakt, 2 = Dokument
@@ -49,6 +96,15 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
     }
     var window: NSWindow!
     var web: WKWebView!
+    var leiste: Griffleiste!
+    var panel: KompaktPanel?
+    var griff: KompaktGriff?
+    var kompakt = false
+    var gross = false
+    var kompaktArt: String {
+        get { UserDefaults.standard.string(forKey: "kompaktArt") ?? "kern" }
+        set { UserDefaults.standard.set(newValue, forKey: "kompaktArt") }
+    }
 
     var startURL: URL {
         let port = 47000 + Int(getuid()) % 1000
@@ -65,7 +121,9 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         config.mediaTypesRequiringUserActionForPlayback = []      // Stimme ohne Klick abspielen
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         if #available(macOS 12.3, *) { config.preferences.isElementFullscreenEnabled = true }   // YouTube-Vollbild
+        config.userContentController.add(self, name: "jarvis")    // Meldungen der Seite (Kompaktansicht)
         web = WKWebView(frame: .zero, configuration: config)
+        vorabSkript()
         web.uiDelegate = self
         web.navigationDelegate = self
         web.setValue(false, forKey: "drawsBackground")
@@ -88,18 +146,233 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         let griff = Griffleiste(frame: NSRect(x: 0, y: inhalt.bounds.height - 28, width: inhalt.bounds.width, height: 28))
         griff.autoresizingMask = [.width, .minYMargin]
         inhalt.addSubview(griff, positioned: .above, relativeTo: web)
+        leiste = griff
         window.contentView = inhalt
         window.isMovable = true
         window.center()
         window.setFrameAutosaveName("JARVIS-Fenster")
-        window.makeKeyAndOrderFront(nil)
+        let kompaktStart = UserDefaults.standard.bool(forKey: "kompaktAktiv")
+        if kompaktStart { kompaktEin() } else { window.makeKeyAndOrderFront(nil) }
 
         AVCaptureDevice.requestAccess(for: .audio) { _ in }      // macOS fragt einmal, dann nie wieder
         globaleTaste()
         ortungStarten()
         web.load(URLRequest(url: startURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        if !kompaktStart { NSApp.activate(ignoringOtherApps: true) }
+    }
+
+    // Seite neu geladen (z. B. nach einem Update): Kompaktansicht wieder herstellen
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if kompakt { js(kompaktJS()) }
+    }
+
+    // Klick aufs Dock-Symbol in der Kompaktansicht: großes Fenster
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if kompakt { vollEin() } else { window.makeKeyAndOrderFront(nil) }
+        return true
+    }
+
+    // ---------- Kompaktansicht ----------
+    func vorabSkript() {
+        let uc = web.configuration.userContentController
+        uc.removeAllUserScripts()
+        let code = "window.JARVIS_APP={kompaktArt:'\(kompaktArt)'};document.documentElement.classList.add('mac-app');"
+        uc.addUserScript(WKUserScript(source: code, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let d = message.body as? [String: Any] else { return }
+        if let a = d["kompaktArt"] as? String, a == "kern" || a == "insel" { artSetzen(a) }
+        if let g = d["groesse"] as? String, kompakt {
+            let neu = g == "gross"
+            if neu != gross { gross = neu; kompaktAnordnen(animiert: true) }
+        }
+        if let a = d["ansicht"] as? String { if a == "kompakt" { kompaktEin() } else { vollEin() } }
+    }
+
+    @objc func kompaktUmschalten(_ sender: Any?) { if kompakt { vollEin() } else { kompaktEin() } }
+
+    func kompaktEin() {
+        if window.styleMask.contains(.fullScreen) {               // erst aus dem Vollbild heraus, sonst bleibt ein leerer Raum
+            window.toggleFullScreen(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in self?.kompaktEin() }
+            return
+        }
+        if panel == nil { panelBauen() }
+        guard let p = panel, let inhalt = p.contentView else { return }
+        kompakt = true
+        gross = false
+        UserDefaults.standard.set(true, forKey: "kompaktAktiv")
+        kompaktAnordnen(animiert: false)
+        web.removeFromSuperview()
+        web.frame = inhalt.bounds
+        web.autoresizingMask = [.width, .height]
+        inhalt.addSubview(web, positioned: .below, relativeTo: griff)
+        js(kompaktJS())
+        p.orderFrontRegardless()
+        window.orderOut(nil)
+    }
+
+    func vollEin() {
+        guard kompakt else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        kompakt = false
+        gross = false
+        UserDefaults.standard.set(false, forKey: "kompaktAktiv")
+        web.removeFromSuperview()
+        if let inhalt = window.contentView {
+            web.frame = NSRect(x: 0, y: 0, width: inhalt.bounds.width, height: inhalt.bounds.height - 28)
+            web.autoresizingMask = [.width, .height]
+            inhalt.addSubview(web, positioned: .below, relativeTo: leiste)
+        }
+        js("window.jarvisKompakt && window.jarvisKompakt('')")
+        panel?.orderOut(nil)
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    func panelBauen() {
+        let p = KompaktPanel(contentRect: NSRect(x: 0, y: 0, width: 180, height: 180),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = true
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = false
+        p.isReleasedWhenClosed = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let inhalt = NSView(frame: NSRect(x: 0, y: 0, width: 180, height: 180))
+        inhalt.wantsLayer = true
+        inhalt.layer?.backgroundColor = NSColor.clear.cgColor
+        let g = KompaktGriff(frame: NSRect(x: 0, y: 0, width: 180, height: 180))
+        g.app = self
+        g.autoresizingMask = []
+        inhalt.addSubview(g)
+        p.contentView = inhalt
+        panel = p
+        griff = g
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.kompakt else { return }
+            self.kompaktAnordnen(animiert: false)
+            self.js(self.kompaktJS())
+        }
+    }
+
+    // Insel: auf dem Bildschirm mit Notch, sonst auf dem Hauptbildschirm (oben mittig, über der Menüleiste)
+    func inselBildschirm() -> NSScreen {
+        NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+    func inselNotch(_ s: NSScreen) -> CGFloat {
+        guard s.safeAreaInsets.top > 0, let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea else { return 0 }
+        return max(0, s.frame.width - l.width - r.width)
+    }
+    func inselHoehe(_ s: NSScreen) -> CGFloat {
+        s.safeAreaInsets.top > 0 ? s.safeAreaInsets.top : NSStatusBar.system.thickness + 6
+    }
+
+    func kernAnker() -> (CGFloat, CGFloat) {
+        let d = UserDefaults.standard
+        if d.object(forKey: "kernX") != nil {
+            let x = CGFloat(d.double(forKey: "kernX")), oben = CGFloat(d.double(forKey: "kernOben"))
+            if NSScreen.screens.contains(where: { $0.frame.insetBy(dx: -20, dy: -20).contains(NSPoint(x: x, y: oben - 90)) }) {
+                return (x, oben)
+            }
+        }
+        let v = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        return (v.maxX - 130, v.minY + 230)                       // Standard: unten rechts
+    }
+    func kernAnkerMerken() {
+        guard let p = panel, kompaktArt == "kern" else { return }
+        UserDefaults.standard.set(Double(p.frame.midX), forKey: "kernX")
+        UserDefaults.standard.set(Double(p.frame.maxY), forKey: "kernOben")
+    }
+
+    func kompaktAnordnen(animiert: Bool) {
+        guard let p = panel, let g = griff else { return }
+        var f: NSRect
+        var griffRahmen: NSRect
+        if kompaktArt == "insel" {
+            p.level = .statusBar                                   // über der Menüleiste, an der Notch
+            let s = inselBildschirm()
+            let oben = inselHoehe(s)
+            let schmal = max(inselNotch(s) + 230, 260)
+            let w = gross ? max(schmal, 560) : schmal
+            let h = gross ? oben + 176 : oben
+            f = NSRect(x: s.frame.midX - w / 2, y: s.frame.maxY - h, width: w, height: h)
+            griffRahmen = NSRect(x: 0, y: h - oben, width: w, height: oben)
+            g.ziehbar = false
+        } else {
+            p.level = .floating
+            let (cx, oben) = kernAnker()
+            let w: CGFloat = gross ? 380 : 180
+            let h: CGFloat = gross ? 350 : 180
+            f = NSRect(x: cx - w / 2, y: oben - h, width: w, height: h)
+            if let v = (NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: cx, y: oben - 90)) }) ?? NSScreen.main)?.visibleFrame {
+                f.origin.x = min(max(f.origin.x, v.minX), v.maxX - w)       // Karte bleibt auf dem Bildschirm
+                f.origin.y = max(f.origin.y, v.minY)
+            }
+            griffRahmen = NSRect(x: w / 2 - 90, y: h - 180, width: 180, height: 180)
+            g.ziehbar = true
+        }
+        if animiert {
+            NSAnimationContext.runAnimationGroup({ c in
+                c.duration = 0.22
+                p.animator().setFrame(f, display: true)
+            }, completionHandler: { g.frame = griffRahmen; p.invalidateCursorRects(for: g) })
+        } else {
+            p.setFrame(f, display: true)
+        }
+        g.frame = griffRahmen
+        p.invalidateCursorRects(for: g)
+    }
+
+    func kompaktJS() -> String {
+        if kompaktArt == "insel" {
+            let s = inselBildschirm()
+            return "window.jarvisKompakt && window.jarvisKompakt('insel',{notch:\(Int(inselNotch(s))),oben:\(Int(inselHoehe(s)))})"
+        }
+        return "window.jarvisKompakt && window.jarvisKompakt('kern',{})"
+    }
+
+    func artSetzen(_ a: String) {
+        kompaktArt = a
+        vorabSkript()
+        js("window.kompaktArtGeaendert && window.kompaktArtGeaendert('\(a)')")
+        if kompakt {
+            gross = false
+            kompaktAnordnen(animiert: false)
+            js(kompaktJS())
+        }
+    }
+
+    func kompaktMenue() -> NSMenu {
+        let m = NSMenu()
+        func eintrag(_ titel: String, _ aktion: Selector, _ an: Bool = false) {
+            let i = NSMenuItem(title: titel, action: aktion, keyEquivalent: "")
+            i.target = self
+            i.state = an ? .on : .off
+            m.addItem(i)
+        }
+        eintrag("Zuhören (⌃⌥J)", #selector(zuhoeren(_:)))
+        eintrag("Großes Fenster (⌃⌥K)", #selector(kompaktUmschalten(_:)))
+        m.addItem(.separator())
+        eintrag("Schwebender Kern", #selector(artKern(_:)), kompaktArt == "kern")
+        eintrag("Insel oben", #selector(artInsel(_:)), kompaktArt == "insel")
+        m.addItem(.separator())
+        eintrag("Einstellungen …", #selector(einstellungenVoll(_:)))
+        eintrag("JARVIS beenden", #selector(beenden(_:)))
+        return m
+    }
+    @objc func artKern(_ sender: Any?) { artSetzen("kern") }
+    @objc func artInsel(_ sender: Any?) { artSetzen("insel") }
+    @objc func einstellungenVoll(_ sender: Any?) { vollEin(); einstellungen(nil) }
+    @objc func beenden(_ sender: Any?) { NSApp.terminate(nil) }
+    @objc func zuhoeren(_ sender: Any?) { js("window.jarvisZuhoeren && window.jarvisZuhoeren()") }
 
     // Mikrofon für JARVIS (nur die lokale Adresse) ohne Nachfrage freigeben
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
@@ -142,8 +415,12 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.beginSheetModal(for: window) { antwort in
-            completionHandler(antwort == .OK ? panel.urls : nil)
+        if kompakt {
+            panel.begin { antwort in completionHandler(antwort == .OK ? panel.urls : nil) }
+        } else {
+            panel.beginSheetModal(for: window) { antwort in
+                completionHandler(antwort == .OK ? panel.urls : nil)
+            }
         }
     }
 
@@ -253,18 +530,34 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         web.evaluateJavaScript("window.startsequenz && window.startsequenz()", completionHandler: nil)
     }
 
-    // ⌥⌘N überall auf dem Mac: Telefonnotiz starten/beenden (braucht keine Bedienungshilfen-Freigabe)
-    var hotKeyRef: EventHotKeyRef?
+    // Tasten überall auf dem Mac (brauchen keine Bedienungshilfen-Freigabe):
+    // ⌥⌘N Telefonnotiz · ⌃⌥K Kompaktansicht ein/aus · ⌃⌥J zuhören
+    var hotKeyRefs: [EventHotKeyRef?] = []
     func globaleTaste() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
-            guard let userData = userData else { return noErr }
+        InstallEventHandler(GetApplicationEventTarget(), { _, ereignis, userData in
+            guard let userData = userData, let ereignis = ereignis else { return noErr }
+            var hk = EventHotKeyID()
+            GetEventParameter(ereignis, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
             let app = Unmanaged<JarvisApp>.fromOpaque(userData).takeUnretainedValue()
-            DispatchQueue.main.async { app.telefonnotiz(nil) }
+            DispatchQueue.main.async {
+                switch hk.id {
+                case 2: app.kompaktUmschalten(nil)
+                case 3: app.zuhoeren(nil)
+                default: app.telefonnotiz(nil)
+                }
+            }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
-        let id = EventHotKeyID(signature: OSType(0x4A52_5653), id: 1)        // 'JRVS'
-        RegisterEventHotKey(UInt32(kVK_ANSI_N), UInt32(cmdKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
+        for (nr, taste, mods) in [(UInt32(1), kVK_ANSI_N, cmdKey | optionKey),
+                                  (UInt32(2), kVK_ANSI_K, controlKey | optionKey),
+                                  (UInt32(3), kVK_ANSI_J, controlKey | optionKey)] {
+            var ref: EventHotKeyRef?
+            let id = EventHotKeyID(signature: OSType(0x4A52_5653), id: nr)        // 'JRVS'
+            RegisterEventHotKey(UInt32(taste), UInt32(mods), id, GetApplicationEventTarget(), 0, &ref)
+            hotKeyRefs.append(ref)
+        }
     }
 
     @objc func einstellungen(_ sender: Any?) {
@@ -351,6 +644,19 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         let full = NSMenuItem(title: "Vollbild", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         full.keyEquivalentModifierMask = [.command, .control]
         view.addItem(full)
+        view.addItem(.separator())
+        let klein = NSMenuItem(title: "Kompaktansicht ein/aus (⌃⌥K)", action: #selector(kompaktUmschalten(_:)), keyEquivalent: "")
+        klein.target = self
+        view.addItem(klein)
+        let kern = NSMenuItem(title: "Kompakt: Schwebender Kern", action: #selector(artKern(_:)), keyEquivalent: "")
+        kern.target = self
+        view.addItem(kern)
+        let insel = NSMenuItem(title: "Kompakt: Insel oben", action: #selector(artInsel(_:)), keyEquivalent: "")
+        insel.target = self
+        view.addItem(insel)
+        let hoer = NSMenuItem(title: "Zuhören (⌃⌥J)", action: #selector(zuhoeren(_:)), keyEquivalent: "")
+        hoer.target = self
+        view.addItem(hoer)
         viewItem.submenu = view
         main.addItem(viewItem)
 
@@ -378,6 +684,16 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         NSApp.helpMenu = hilfe
 
         NSApp.mainMenu = main
+    }
+}
+
+// Häkchen im Menü: welche Kompaktansicht gewählt ist
+extension JarvisApp: NSMenuItemValidation {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(artKern(_:)) { menuItem.state = kompaktArt == "kern" ? .on : .off }
+        if menuItem.action == #selector(artInsel(_:)) { menuItem.state = kompaktArt == "insel" ? .on : .off }
+        if menuItem.action == #selector(kompaktUmschalten(_:)) { menuItem.state = kompakt ? .on : .off }
+        return true
     }
 }
 

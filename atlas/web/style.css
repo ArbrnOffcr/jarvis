@@ -964,6 +964,7 @@ body.mobil .pl-laut{display:none}
 .vb-zeile summary em.ok{color:var(--good)}.vb-zeile summary em.warn{color:var(--warn)}
 .vb-inhalt{padding:2px 0 14px 14px}
 .vb-hilfe{margin:0 0 10px;font-size:12px;color:var(--ink2);line-height:1.55}
+.vb-hilfe.vb-warn{color:var(--warn,#e0a63a);border-left:2px solid currentColor;padding-left:8px}
 .vb-hilfe a{color:var(--accent);cursor:pointer}
 .vb-reihe{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .vb-feld{margin:0 0 9px}
@@ -2138,3 +2139,47 @@ body.rein #jv-version{opacity:.3}
 /* Zeitbilanz einer Antwort */
 .msg .bilanz{margin-top:4px;font:500 9.5px var(--mono);letter-spacing:.06em;color:var(--muted)}
 body.rein .chat .msg .bilanz{display:none}
+
+/* ===== Kompaktansicht (Mac-App): Schwebender Kern / Insel oben ===== */
+html:not(.mac-app) .nur-app{display:none!important}
+#k-anzeige,#k-orb{display:none}
+html.kompakt,html.kompakt body,body.kompakt,body.kompakt.rein{background:transparent!important}
+body.kompakt .rein-hud,body.kompakt .ask,body.kompakt #histbtn,body.kompakt .boot,body.kompakt .scan,
+body.kompakt .ansicht,body.kompakt .karten,body.kompakt #tip{display:none!important}
+body.kompakt.still{cursor:auto}
+body.kompakt .stage{background:none!important}
+body.kompakt .toast{left:8px;right:8px;bottom:8px;top:auto;max-width:none;font-size:11px;transform:none}
+body.kompakt .chat{position:fixed;transform:none;margin:0;width:auto;max-width:none;opacity:0;pointer-events:none;
+  background:rgba(3,10,18,.88)!important;border:1px solid rgba(120,200,255,.18)!important;border-radius:16px;padding:10px 14px;
+  overflow-y:auto;backdrop-filter:blur(14px);transition:opacity .25s ease;z-index:4}
+body.kompakt.k-gross .chat{opacity:1;pointer-events:auto}
+body.kompakt .chat.ruhig{opacity:0}
+body.kompakt .chat .msg.zeige{text-align:left}
+body.kompakt .chat .msg.user.zeige{position:static;width:auto;margin:0 0 6px}
+body.kompakt .chat .msg.user .body{font-size:10.5px}
+body.kompakt .chat .msg.atlas .body{font-size:13px;line-height:1.45;max-height:none;mask-image:none!important}
+body.kompakt .modal .dialog{width:calc(100vw - 24px);max-width:none;padding:12px 14px;font-size:12px}
+body.kompakt.k-visuell.k-gross #k-anzeige{display:block;position:fixed;right:14px;bottom:10px;z-index:5;
+  font:600 9px var(--mono);letter-spacing:.16em;color:#001218;background:var(--accent);border:0;border-radius:12px;padding:6px 10px;cursor:pointer}
+/* Schwebender Kern: 180 × 180 oben mittig im Fenster, darunter die Karte */
+body.k-kern .stage{position:fixed;inset:auto;top:0;left:calc(50% - 90px);width:180px;height:180px;overflow:visible}
+body.k-kern .core-state{position:fixed;top:160px;bottom:auto;left:0;right:0;width:auto;transform:none;text-align:center;
+  font:500 7.5px var(--mono);letter-spacing:.3em;opacity:0;transition:opacity .25s}
+body.k-kern.k-gross .core-state{opacity:.85}
+body.k-kern .chat{top:182px;bottom:8px;left:8px;right:8px;text-align:left}
+body.k-kern.k-visuell .chat{bottom:40px}
+/* Insel: schwarze Leiste an der Notch – Kugel links, Status rechts, Antwort darunter */
+body.k-insel::before{content:"";position:fixed;inset:0;background:#000;border-radius:0 0 22px 22px;z-index:0}
+body.k-insel #core,body.k-insel #core3d,body.k-insel #avatar-box{display:none!important}
+body.k-insel .stage{position:fixed;inset:0;background:none}
+body.k-insel #k-orb{display:block;position:fixed;top:calc((var(--k-oben) - 28px) / 2);left:14px;width:28px;height:28px;z-index:3}
+body.k-insel .core-state{position:fixed;top:0;bottom:auto;left:auto;right:16px;height:var(--k-oben);transform:none;
+  width:calc(50% - var(--k-notch) / 2 - 26px);text-align:right;font:500 8px var(--mono);line-height:var(--k-oben);letter-spacing:.14em;opacity:.85;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:3}
+body.k-insel .chat{top:calc(var(--k-oben) + 6px);bottom:12px;left:18px;right:18px;background:rgba(255,255,255,.04);border-color:rgba(120,200,255,.12)}
+body.k-insel.k-visuell .chat{bottom:42px}
+/* Kompakt: alles andere (Schnellleiste, Fahrzeug-/Immobilienfenster, Versionsanzeige …) ausblenden */
+body.kompakt > *:not(main):not(#modal):not(#toast):not(#k-anzeige):not(#k-orb){display:none!important}
+body.kompakt main.grid > *:not(.center){display:none!important}
+body.kompakt main .center > *:not(.stage){display:none!important}
+body.kompakt .stage > *:not(#core):not(#core3d):not(#avatar-box):not(#state):not(#chat){display:none!important}

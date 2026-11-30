@@ -1,5 +1,5 @@
 """JARVIS – persönlicher AI-Assistent (Paketname: atlas)."""
-__version__ = "0.42.0"
+__version__ = "0.44.0"
 
 import mimetypes as _mimetypes
 

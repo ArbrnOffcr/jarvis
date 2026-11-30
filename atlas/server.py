@@ -383,6 +383,7 @@ class Session:
         self.task: asyncio.Task | None = None  # laufende Antwort (abbrechbar)
         self.fremd: list[str] = []   # Quellen fremder Inhalte in diesem Durchlauf (Mail, Dokument, Web …)
         self.zeiten: list = []       # (Werkzeug, Sekunden) der laufenden Antwort
+        self.ersetzt = False         # laufende Antwort wird gerade durch eine neue ersetzt
 
 
 MAX_STEPS = 8
@@ -519,6 +520,10 @@ async def _chat_inner(ws: WebSocket, s: Session, text: str, stimme: bool = False
     c = get_core()
     s.fremd = []                                  # Fremdinhalt-Markierung gilt je Auftrag
     s.zeiten = []
+    try:                                          # sofort zeigen: verstanden, angekommen, wird bearbeitet
+        await ws.send_json({"type": "phase", "name": "angenommen"})
+    except Exception:
+        pass
     t0 = time.monotonic(); t_erst = None          # Messung: bis zum ersten Wort / gesamt
     s_modell = 0.0                                # reine Modellzeit (alle Schritte), ohne Werkzeuge
     lokal, claude = c.providers["lokal"], c.providers["claude"]
@@ -2606,18 +2611,39 @@ async def ws_endpoint(ws: WebSocket, token: str = ""):
     await begruessen()
     ws._atlas_session = s
 
+    async def puls():
+        """Lebenszeichen alle 5 s, solange eine Anfrage läuft – die Oberfläche erkennt so einen hängenden Auftrag."""
+        while True:
+            await asyncio.sleep(5)
+            try:
+                await ws.send_json({"type": "puls"})
+            except Exception:
+                return
+
     async def antworten(m: dict):
+        herz = asyncio.create_task(puls())
         try:
             await _chat(ws, s, m["text"].strip(), bool(m.get("stimme")),
                         m.get("quelle", ""), m.get("dokumente") or [])
-        except (WebSocketDisconnect, asyncio.CancelledError):
+        except WebSocketDisconnect:
             pass
+        except asyncio.CancelledError:
+            # abgebrochen („Stopp“, Dazwischenreden): die Oberfläche muss das Ende erfahren, sonst bleibt sie „beschäftigt“
+            # und parkt jede weitere Spracheingabe. Ersetzt eine neue Anfrage diese, meldet die neue das Ende.
+            if not s.ersetzt:
+                try:
+                    await ws.send_json({"type": "done", "target": "", "model": "", "unterbrochen": True,
+                                        "tokens_in": 0, "tokens_out": 0})
+                except Exception:
+                    pass
         except Exception as e:             # Fehler melden, Verbindung halten
             c.audit.log("fehler", text=f"{type(e).__name__}: {e}"[:200])
             try:
                 await ws.send_json({"type": "error", "text": f"Interner Fehler: {e}"[:200]})
             except Exception:
                 pass
+        finally:
+            herz.cancel()
 
     try:
         while True:
@@ -2650,11 +2676,13 @@ async def ws_endpoint(ws: WebSocket, token: str = ""):
                     c.karte.standort = (float(st["lat"]), float(st["lon"]), time.time())
                     asyncio.get_running_loop().run_in_executor(None, c.standort.setzen, st["lat"], st["lon"], None, "browser")
                 if s.task and not s.task.done():   # vorherige Antwort läuft noch: erst beenden
+                    s.ersetzt = True
                     s.task.cancel()
                     try:
                         await asyncio.wait_for(asyncio.shield(s.task), 3)
                     except BaseException:
                         pass
+                s.ersetzt = False
                 s.task = asyncio.create_task(antworten(msg))
             elif kind == "mode":
                 s.mode = msg.get("value", "auto")

@@ -22,8 +22,8 @@ from urllib.parse import urlencode
 
 import httpx
 
-from atlas.keystore import get_secret, set_secret
-from atlas.paths import LOCAL_DIR, PORT, REPO_DIR
+from atlas.keystore import get_secret, secret_status, set_secret
+from atlas.paths import HOST, LOCAL_DIR, PORT, REPO_DIR, read_private_json, write_private_json
 from atlas.tools import S, Tool, ToolError
 
 SERVER = {"eu": "https://fleet-api.prd.eu.vn.cloud.tesla.com", "na": "https://fleet-api.prd.na.vn.cloud.tesla.com"}
@@ -31,6 +31,12 @@ TOKEN_URL = "https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token"
 AUTH_URL = "https://auth.tesla.com/oauth2/v3/authorize"
 SCOPES = "openid offline_access vehicle_device_data vehicle_location vehicle_cmds vehicle_charging_cmds"
 ORDNER = LOCAL_DIR / "tesla"
+MACS = "tesla_macs.json"     # in ATLAS-Privat: auf welchen Macs Tesla eingerichtet ist (nur Gerätename, Fahrzeugname, Datum)
+GEHEIM = ("tesla_client_id", "tesla_client_secret", "tesla_refresh")
+
+
+def mac_name(host: str) -> str:
+    return (host or "").replace("-", " ").strip() or "anderer Mac"
 VENV = LOCAL_DIR / "tesla-venv"
 HELFER = REPO_DIR / "atlas" / "tesla_helfer.py"
 BIB = "tesla-fleet-api==1.18.1"
@@ -61,6 +67,8 @@ class Tesla:
         self._oauth_state = ""
         self._helfer_laeuft = False
         ORDNER.mkdir(parents=True, exist_ok=True)
+        if not core.cfg.get("_test"):              # beim Start vermerken, ob Tesla auf diesem Mac eingerichtet ist
+            threading.Thread(target=self.bereit, daemon=True, name="tesla-vermerk").start()
 
     # ------------------------------------------------------------ Zustand der Einrichtung
     def _zustand(self) -> dict:
@@ -75,11 +83,51 @@ class Tesla:
         return z
 
     def bereit(self) -> bool:
-        return bool(get_secret("tesla_refresh") and self._zustand().get("vin"))
+        ok = bool(get_secret("tesla_refresh") and self._zustand().get("vin"))
+        self._vermerken(ok)
+        return ok
+
+    # ------------------------------------------------------------ welcher Mac hat Tesla?
+    def _vermerken(self, ok: bool) -> None:
+        """Gemeinsam (iCloud) festhalten, ob Tesla auf DIESEM Mac eingerichtet ist – ohne jedes Geheimnis.
+        Ist der Schlüsselbund nur gesperrt, bleibt der Eintrag stehen (die Einrichtung ist ja nicht weg)."""
+        try:
+            m = read_private_json(MACS, {})
+            if ok and HOST not in m:
+                m[HOST] = {"fahrzeug": self._zustand().get("name", "Tesla"), "seit": datetime.now().strftime("%Y-%m-%d")}
+                write_private_json(MACS, m)
+            elif not ok and HOST in m and self._schluesselbund() != "gesperrt":
+                m.pop(HOST)
+                write_private_json(MACS, m)
+        except Exception:
+            pass
+
+    def andere_macs(self) -> list[str]:
+        try:
+            return [mac_name(h) for h in read_private_json(MACS, {}) if h != HOST]
+        except Exception:
+            return []
+
+    def _schluesselbund(self) -> str:
+        """'ok', 'fehlt' oder 'gesperrt' – gesperrt, sobald einer der Einträge nicht gelesen werden durfte."""
+        st = [secret_status(n) for n in GEHEIM]
+        return "gesperrt" if "gesperrt" in st else "fehlt" if "fehlt" in st else "ok"
+
+    def _nicht_bereit_grund(self) -> str:
+        sb = self._schluesselbund()
+        if sb == "gesperrt":
+            return ("Der Schlüsselbund verweigert JARVIS gerade den Zugriff auf die Tesla-Anmeldung – die Einrichtung ist "
+                    "nicht weg. Mac entsperren bzw. die Schlüsselbund-Abfrage mit „Immer erlauben“ bestätigen, dann erneut.")
+        andere = self.andere_macs()
+        if andere and not self._zustand().get("vin"):
+            return (f"Tesla ist auf diesem Mac ({mac_name(HOST)}) nicht eingerichtet, sondern auf {', '.join(andere)}. "
+                    "Frag dort oder richte Tesla hier unter Einstellungen → Verbindungen → Tesla ein.")
+        return "Tesla ist nicht verbunden – Einstellungen → Verbindungen → Tesla"
 
     def einrichtung(self) -> dict:
         z = self._zustand()
-        return {"app": bool(get_secret("tesla_client_id") and get_secret("tesla_client_secret")),
+        self.bereit()
+        return {"dieser_mac": mac_name(HOST), "andere_macs": self.andere_macs(), "schluesselbund": self._schluesselbund(),"app": bool(get_secret("tesla_client_id") and get_secret("tesla_client_secret")),
                 "helfer": (VENV / "bin" / "python").exists(), "helfer_laedt": self._helfer_laeuft,
                 "schluessel": (ORDNER / "public_key.pem").exists(), "domain": z.get("domain", ""),
                 "veroeffentlicht": bool(z.get("veroeffentlicht")), "registriert": bool(z.get("registriert")),
@@ -258,6 +306,7 @@ class Tesla:
         if autos:
             a = autos[0]
             self._zustand_setzen(vin=a.get("vin", ""), name=a.get("display_name") or "Tesla", fehler="")
+            self._vermerken(True)
         return autos[0].get("display_name", "Tesla") if autos else ""
 
     def _tokens_merken(self, j: dict) -> None:
@@ -272,7 +321,7 @@ class Tesla:
                 return get_secret("tesla_access")
             rt = get_secret("tesla_refresh")
             if not rt:
-                raise ToolError("Tesla ist nicht verbunden – Einstellungen → Verbindungen → Tesla")
+                raise ToolError(self._nicht_bereit_grund())
             r = httpx.post(TOKEN_URL, data={"grant_type": "refresh_token", "client_id": get_secret("tesla_client_id"),
                                             "refresh_token": rt}, timeout=30)
             if r.status_code != 200:
@@ -301,7 +350,7 @@ class Tesla:
     def _vin(self) -> str:
         vin = self._zustand().get("vin")
         if not vin:
-            raise ToolError("Kein Fahrzeug verbunden – Einstellungen → Verbindungen → Tesla")
+            raise ToolError(self._nicht_bereit_grund())
         return vin
 
     def _zustand_auto(self) -> str:
