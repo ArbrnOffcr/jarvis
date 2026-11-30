@@ -38,6 +38,32 @@ final class JarvisFenster: NSWindow, NSServicesMenuRequestor {
     func readSelection(from pboard: NSPasteboard) -> Bool { empfang?(pboard) ?? false }
 }
 
+// Absturz der App (Objective-C-Ausnahme): Grund und Aufrufstapel nach ~/.atlas/logs/app_absturz.log
+func absturzProtokollAn() {
+    NSSetUncaughtExceptionHandler { e in
+        let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".atlas/logs/app_absturz.log")
+        let text = "\(Date()) \(e.name.rawValue): \(e.reason ?? "")\n\(e.callStackSymbols.joined(separator: "\n"))\n\n"
+        if let h = try? FileHandle(forWritingTo: f) {
+            h.seekToEndOfFile(); h.write(Data(text.utf8)); h.closeFile()
+        } else {
+            try? text.write(to: f, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
+// Abgerundete Maske für das Glas hinter der Antwortkarte
+func glasMaske(_ r: CGFloat) -> NSImage {
+    let d = r * 2 + 1
+    let img = NSImage(size: NSSize(width: d, height: d), flipped: false) { rect in
+        NSColor.black.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+        return true
+    }
+    img.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+    img.resizingMode = .stretch
+    return img
+}
+
 // ---------- Kompaktansicht: JARVIS klein neben der Arbeit ----------
 // Schwebendes Hilfsfenster: liegt über allen Fenstern und Schreibtischen, nimmt anderen Programmen aber nie den Fokus
 // (du tippst weiter, während JARVIS zuhört oder spricht).
@@ -99,6 +125,7 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
     var leiste: Griffleiste!
     var panel: KompaktPanel?
     var griff: KompaktGriff?
+    var glas: NSVisualEffectView?                 // „Glas“ hinter der Antwortkarte: der Schreibtisch scheint verschwommen durch
     var kompakt = false
     var gross = false
     var kompaktArt: String {
@@ -152,14 +179,16 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         window.isMovable = true
         window.center()
         window.setFrameAutosaveName("JARVIS-Fenster")
-        let kompaktStart = UserDefaults.standard.bool(forKey: "kompaktAktiv")
-        if kompaktStart { kompaktEin() } else { window.makeKeyAndOrderFront(nil) }
+        // Immer im normalen Fenster starten (Startsequenz sichtbar und abbrechbar); umschalten mit ⌃⌥K
+        UserDefaults.standard.removeObject(forKey: "kompaktAktiv")
+        window.makeKeyAndOrderFront(nil)
+        absturzProtokollAn()
 
         AVCaptureDevice.requestAccess(for: .audio) { _ in }      // macOS fragt einmal, dann nie wieder
         globaleTaste()
         ortungStarten()
         web.load(URLRequest(url: startURL, cachePolicy: .reloadIgnoringLocalCacheData))
-        if !kompaktStart { NSApp.activate(ignoringOtherApps: true) }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     // Seite neu geladen (z. B. nach einem Update): Kompaktansicht wieder herstellen
@@ -188,19 +217,33 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
             let neu = g == "gross"
             if neu != gross { gross = neu; kompaktAnordnen(animiert: true) }
         }
-        if let a = d["ansicht"] as? String { if a == "kompakt" { kompaktEin() } else { vollEin() } }
+        if let a = d["ansicht"] as? String {
+            DispatchQueue.main.async { [weak self] in if a == "kompakt" { self?.kompaktEin() } else { self?.vollEin() } }
+        }
     }
 
-    @objc func kompaktUmschalten(_ sender: Any?) { if kompakt { vollEin() } else { kompaktEin() } }
+    @objc func kompaktUmschalten(_ sender: Any?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.kompakt { self.vollEin() } else { self.kompaktEin() }
+        }
+    }
 
     func kompaktEin() {
+        if kompakt { return }
         if window.styleMask.contains(.fullScreen) {               // erst aus dem Vollbild heraus, sonst bleibt ein leerer Raum
+            var beob: NSObjectProtocol?
+            beob = NotificationCenter.default.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window,
+                                                          queue: .main) { [weak self] _ in
+                if let b = beob { NotificationCenter.default.removeObserver(b) }
+                self?.kompaktEin()
+            }
             window.toggleFullScreen(nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in self?.kompaktEin() }
             return
         }
         if panel == nil { panelBauen() }
         guard let p = panel, let inhalt = p.contentView else { return }
+        window.makeFirstResponder(nil)
         kompakt = true
         gross = false
         UserDefaults.standard.set(true, forKey: "kompaktAktiv")
@@ -249,6 +292,17 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         let inhalt = NSView(frame: NSRect(x: 0, y: 0, width: 180, height: 180))
         inhalt.wantsLayer = true
         inhalt.layer?.backgroundColor = NSColor.clear.cgColor
+        let ev = NSVisualEffectView(frame: .zero)
+        ev.material = .hudWindow
+        ev.blendingMode = .behindWindow
+        ev.state = .active
+        ev.appearance = NSAppearance(named: .darkAqua)
+        ev.maskImage = glasMaske(16)
+        ev.isHidden = true
+        ev.alphaValue = 0
+        ev.autoresizingMask = []
+        inhalt.addSubview(ev)
+        glas = ev
         let g = KompaktGriff(frame: NSRect(x: 0, y: 0, width: 180, height: 180))
         g.app = self
         g.autoresizingMask = []
@@ -297,20 +351,22 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         guard let p = panel, let g = griff else { return }
         var f: NSRect
         var griffRahmen: NSRect
+        var glasRahmen = NSRect.zero
         if kompaktArt == "insel" {
             p.level = .statusBar                                   // über der Menüleiste, an der Notch
             let s = inselBildschirm()
             let oben = inselHoehe(s)
             let schmal = max(inselNotch(s) + 230, 260)
             let w = gross ? max(schmal, 560) : schmal
-            let h = gross ? oben + 176 : oben
+            let h = gross ? oben + 130 : oben
             f = NSRect(x: s.frame.midX - w / 2, y: s.frame.maxY - h, width: w, height: h)
-            griffRahmen = NSRect(x: 0, y: h - oben, width: w, height: oben)
+            griffRahmen = NSRect(x: (w - schmal) / 2, y: h - oben, width: schmal, height: oben)
+            glasRahmen = NSRect(x: 18, y: 12, width: w - 36, height: max(0, h - oben - 18))      // wie .chat im CSS
             g.ziehbar = false
         } else {
             p.level = .floating
             let (cx, oben) = kernAnker()
-            let w: CGFloat = gross ? 380 : 180
+            let w: CGFloat = gross ? 340 : 180
             let h: CGFloat = gross ? 350 : 180
             f = NSRect(x: cx - w / 2, y: oben - h, width: w, height: h)
             if let v = (NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: cx, y: oben - 90)) }) ?? NSScreen.main)?.visibleFrame {
@@ -318,7 +374,18 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
                 f.origin.y = max(f.origin.y, v.minY)
             }
             griffRahmen = NSRect(x: w / 2 - 90, y: h - 180, width: 180, height: 180)
+            glasRahmen = NSRect(x: 8, y: 8, width: w - 16, height: max(0, h - 190))                 // wie .chat im CSS
             g.ziehbar = true
+        }
+        if let ev = glas {
+            ev.frame = glasRahmen
+            if gross {
+                ev.isHidden = false
+                NSAnimationContext.runAnimationGroup({ c in c.duration = 0.3; ev.animator().alphaValue = 1 })
+            } else {
+                ev.alphaValue = 0
+                ev.isHidden = true
+            }
         }
         if animiert {
             NSAnimationContext.runAnimationGroup({ c in
@@ -458,7 +525,9 @@ final class JarvisApp: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigati
         completionHandler(alert.runModal() == .alertFirstButtonReturn ? feld.stringValue : nil)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    // Schwebende Hilfsfenster zählen für macOS nicht als Fenster: ohne diese Ausnahme beendete sich JARVIS,
+    // sobald das große Fenster für die Kompaktansicht ausgeblendet wurde.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !kompakt }
 
     // ---------- Vom iPhone importieren (Foto aufnehmen / Dokumente scannen) ----------
     func menuWillOpen(_ menu: NSMenu) {
