@@ -1,6 +1,6 @@
 # JARVIS – Funktionsliste
 
-Stand: 07.12.2026 · Version 0.45.1
+Stand: 07.12.2026 · Version 0.45.2
 Diese Liste wird bei jeder Änderung an JARVIS mitgepflegt. JARVIS liest sie selbst, wenn du ihn fragst: „Was kannst du?“
 
 Bedeutung der Zeichen:
@@ -153,6 +153,8 @@ Bedeutung der Zeichen:
 | Steuer-Sammelmappe: Excel-Liste für den Steuerberater | ✅ | |
 | Haushaltsbuch: Verträge, Abos, Versicherungen; Beitragsänderungen melden | ✅ | |
 | Beihilfe/PKV: Arztrechnungen erfassen, Anträge und Zahlungen erinnern, Bescheide zuordnen | ⚙️ | Excel-Übersicht im passenden Format nötig |
+| Abhaken zuverlässig: Hakst du eine Erinnerung der Liste „Beihilfe & PKV“ ab (Beihilfe beantragt, PKV eingereicht, überwiesen), steht das nach wenigen Sekunden in der Lebensfinanzplanung (Spalte G, J bzw. F) – doppelt abgesichert: über die gespeicherte Erinnerung und zusätzlich über Titel/Notiz (Kind + Rechnungsnummer), falls der Zustand fehlt oder die Erinnerung neu angelegt wurde; fehlende Rechnungen stellt JARVIS aus Excel und Erinnerungen wieder her | ✅ | läuft auf dem Mac mit der Wache |
+| Beihilfe-Zustand geht nicht verloren: Beide Macs und alle Abläufe speichern nur ihre eigenen Änderungen (Drei-Wege-Abgleich mit der aktuellen iCloud-Datei); überschreibt ein Mac mit einem älteren Stand, holt der andere seine Rechnungen aus einem lokalen Journal zurück; zurückgenommene Einträge bleiben weg | ✅ | automatisch |
 | Arztrechnungen am Inhalt erkennen: JARVIS liest jeden neuen Scan lokal und erkennt am Dokument – Arztpraxis, Gebührenziffern (GOÄ/GOZ), Leistungen, Patient –, dass es eine Arztrechnung ist und für welches Kind; der Dateiname spielt keine Rolle mehr (ein Kürzel wie [LGU] gilt nur noch als Hinweis, etwa wenn sich der Text nicht lesen lässt). Rechnungsnummer, Datum, Betrag und Bankverbindung kommen aus dem Dokument; Bescheide, Handwerkerrechnungen und Briefe werden nicht verwechselt; in Grenzfällen entscheidet das lokale Modell | ✅ | alles nur lokal – der Text geht nie an Claude; ist unklar, für welches Kind, oder fehlt die Nummer, fragt JARVIS nach („Die Rechnung … ist für Lia“); „Verarbeite die Rechnung …“ verarbeitet eine bestimmte Datei neu; früher falsch eingeordnete Scans im Ordner prüft er einmal nach Inhalt nach |
 | PKV-Antrag selbst im uniVersa-Kundenportal einreichen: einmal einlernen (du reichst im JARVIS-Browserfenster ein, er schreibt mit – ohne Passwort; bei „Durchsuchen“ legt er die Belege selbst ein), danach meldet er sich an, holt den Anmeldecode aus deiner Mail, lädt alle offenen Rechnungen (beider Kinder) in einem Antrag hoch, sendet ab und legt die Bestätigung ins PKV-Archiv; Browser: Safari-Technik (WebKit), kein Chrome nötig | 🔒 | `jarvis setup universa` (Zugang nur im Schlüsselbund), dann „Lerne die PKV-Einreichung“ / „Reiche die PKV ein“; mit Befugnis „pkv_einreichen“ täglich 19 Uhr selbstständig; bei Captcha, verändertem Portal oder fehlendem Code hört er auf; Beihilfe Bund nur per App – dort weiter du |
 | PKV sofort einreichen: Erkennt JARVIS eine neue Arztrechnung, stellt er den PKV-Antrag selbst – nach 3 Minuten Sammelzeit, damit mehrere Scans einer Runde in einen Antrag kommen; Meldung und Bestätigung im PKV-Archiv wie gewohnt | ✅ | eingeschaltet (config.yaml: beihilfe → pkv_portal → sofort: true); braucht die eingelernte Einreichung; bei Captcha oder verändertem Portal hört er auf |

@@ -22,9 +22,10 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from atlas.archiv.extract import extract
-from atlas.paths import read_private_json, write_private_json
+from atlas.paths import LOCAL_DIR, read_private_json, write_private_json
 from atlas.tools import S, Tool, ToolError, jxa
 from atlas.workflows import beihilfe_parser as P
+from atlas.zustand_sync import Zustand, dateisperre, mergen, sperre
 
 ZUSTAND = "beihilfe.json"
 AN, AUS = "☑", "☐"
@@ -148,6 +149,53 @@ function run(argv){
   catch(e) { return JSON.stringify({ok:false}); }
 }"""
 
+ERINNERUNGEN_LISTE = r"""
+function run(argv){
+  const app=Application('Reminders'); let l=null;
+  try { l=app.lists.byName(argv[0]); l.name(); } catch(e) { return JSON.stringify([]); }
+  const rs=l.reminders; const ids=rs.id(), n=rs.name(), c=rs.completed(), b=rs.body(); let cd=[];
+  try { cd=rs.completionDate(); } catch(e) { cd=[]; }
+  return JSON.stringify(ids.map((id,i)=>({id:id, titel:n[i]||'', erledigt:!!c[i], notiz:String(b[i]||'').slice(0,600),
+                                          am:(cd[i]?new Date(cd[i]).toISOString():null)})));
+}"""
+
+# Erinnerungstitel → Art (so legt erinnerungen_anlegen sie an; ältere/abgeänderte Titel tolerant)
+ART_TITEL = (("beihilfe", re.compile(r"^\s*Beihilfe\b.*\b(beantragen|einreichen)", re.I)),
+             ("pkv", re.compile(r"^\s*(uniVersa\s*)?\(?PKV\)?.*\b(einreichen|beantragen)", re.I)),
+             ("zahlung", re.compile(r"^\s*Überweis", re.I)))
+SPALTE = {"beihilfe": "G", "pkv": "J", "zahlung": "F"}
+EXCEL_FELD = {"beihilfe": "bh_antrag", "pkv": "pkv_antrag", "zahlung": "ueberwiesen"}
+ART_TEXT = {"beihilfe": "Beihilfe-Antrag gestellt", "pkv": "PKV-Antrag gestellt", "zahlung": "Rechnung überwiesen"}
+JOURNAL = LOCAL_DIR / "cache" / "beihilfe_journal.json"
+
+
+def nr_norm(x) -> str:
+    s = re.sub(r"\s+", "", str(x or "")).lower()
+    return s[:-2] if s.endswith(".0") else s
+
+
+def erinnerung_deuten(titel: str, notiz: str = ""):
+    """(art, kind, nr) aus einer Erinnerung „Beihilfe beantragen – Lia · 9005562650 · 60,85 €“ – sonst None."""
+    art = next((a for a, rx in ART_TITEL if rx.search(titel or "")), None)
+    if not art:
+        return None
+    kind = nr = ""
+    if "–" in titel:
+        teile = [t.strip() for t in titel.split("–", 1)[1].split("·")]
+        kind = teile[0] if teile else ""
+        nr = teile[1] if len(teile) > 1 else ""
+    m = re.search(r"Rechnungsnummer:\s*(\S+)", notiz or "")
+    if m:
+        nr = m.group(1)
+    return (art, kind, nr) if nr else None
+
+
+def _notizfeld(notiz: str, feld: str) -> str:
+    m = re.search(rf"^{feld}:\s*(.+)$", notiz or "", re.M)
+    v = m.group(1).strip() if m else ""
+    return "" if v in ("–", "-") else v
+
+
 REMINDERS_DB = Path.home() / "Library" / "Group Containers" / "group.com.apple.reminders" / "Container_v1" / "Stores"
 
 
@@ -207,14 +255,96 @@ class Beihilfe:
         return self.cfg.get("kinder") or {}
 
     # ------------------------------------------------------------ Zustand
-    def zustand(self) -> dict:
-        z = read_private_json(ZUSTAND, {})
+    @staticmethod
+    def _vorgaben(z: dict) -> dict:
         z.setdefault("rechnungen", {}); z.setdefault("dateien", {}); z.setdefault("excel_ausstehend", [])
         z.setdefault("gemeldet", {})
         return z
 
+    def zustand(self) -> dict:
+        """Zustand lesen und den Stand merken (Basis für das verlustfreie Speichern). Rechnungen, die dieser Mac
+        erfasst hat und die in der gemeinsamen Datei fehlen (überschrieben), kommen aus dem lokalen Journal zurück."""
+        import copy
+        z = self._vorgaben(read_private_json(ZUSTAND, {}))
+        basis = copy.deepcopy(z)
+        for key in (z.get("entfernt") or {}):          # zurückgenommene Einträge bleiben weg
+            z["rechnungen"].pop(key, None)
+        self._journal_einspielen(z)
+        zz = Zustand(z)
+        zz.basis = basis
+        return zz
+
     def speichern(self, z: dict) -> None:
-        write_private_json(ZUSTAND, z)
+        """Verlustfrei speichern: Datei frisch lesen, nur die eigenen Änderungen übernehmen (Drei-Wege-Abgleich) –
+        nichts, was ein anderer Thread oder der andere Mac inzwischen eingetragen hat, geht verloren."""
+        import copy
+        with sperre(ZUSTAND), dateisperre(LOCAL_DIR / "cache" / "beihilfe.lock"):
+            basis = getattr(z, "basis", None)
+            if basis is not None:
+                mergen(basis, z, self._vorgaben(read_private_json(ZUSTAND, {})))
+            for key in (z.get("entfernt") or {}):
+                z.get("rechnungen", {}).pop(key, None)
+            self._journal_fortschreiben(z, basis)
+            write_private_json(ZUSTAND, dict(z))
+            if isinstance(z, Zustand):
+                z.basis = copy.deepcopy(dict(z))
+
+    # Lokales Journal: jede Rechnung, die DIESER Mac anlegt oder ändert, steht zusätzlich hier. Überschreibt der
+    # andere Mac die iCloud-Datei mit einem älteren Stand, wird sie beim nächsten Lesen wiederhergestellt.
+    def _journal(self) -> dict:
+        import json
+        try:
+            return json.loads(JOURNAL.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def _journal_fortschreiben(self, z: dict, basis: dict | None) -> None:
+        import json
+        j = self._journal()
+        jr = j.setdefault("rechnungen", {})
+        vorher = (basis or {}).get("rechnungen", {})
+        neu = False
+        for key, r in (z.get("rechnungen") or {}).items():
+            if basis is None or vorher.get(key) != r:
+                jr[key] = {"eintrag": r, "ts": datetime.now().isoformat(timespec="seconds")}
+                neu = True
+        for key in (z.get("entfernt") or {}):
+            if jr.pop(key, None) is not None:
+                neu = True
+        grenze = (datetime.now() - timedelta(days=120)).isoformat()
+        for key in [k for k, v in jr.items() if str(v.get("ts", "")) < grenze]:
+            del jr[key]
+            neu = True
+        if neu:
+            try:
+                JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+                tmp = JOURNAL.with_suffix(".tmp")
+                tmp.write_text(json.dumps(j, ensure_ascii=False, indent=1), encoding="utf-8")
+                tmp.replace(JOURNAL)
+            except OSError:
+                pass
+
+    def _journal_einspielen(self, z: dict) -> list[str]:
+        entfernt = z.get("entfernt") or {}
+        zurueck = []
+        for key, e in (self._journal().get("rechnungen") or {}).items():
+            eintrag = e.get("eintrag") or {}
+            if key in entfernt or not eintrag:
+                continue
+            r = z["rechnungen"].get(key)
+            if r is None:
+                z["rechnungen"][key] = r = __import__("copy").deepcopy(eintrag)
+                zurueck.append(key)
+            else:                                        # abgehakte Schritte und Erinnerungen gehen nie verloren
+                for feld in ("erledigt", "erinnerungen"):
+                    for art, v in (eintrag.get(feld) or {}).items():
+                        if v and not (r.get(feld) or {}).get(art):
+                            r.setdefault(feld, {})[art] = v
+        gemeldet = getattr(self, "_journal_gemeldet", set())
+        if [k for k in zurueck if k not in gemeldet]:
+            self.c.audit.log("beihilfe", text="Zustand wiederhergestellt (war überschrieben): " + ", ".join(zurueck))
+        self._journal_gemeldet = gemeldet | set(zurueck)
+        return zurueck
 
     def melden(self, text: str, einmal: str = "") -> None:
         if einmal:
@@ -654,6 +784,7 @@ class Beihilfe:
         # 3) Erinnerungen – Beihilfe, PKV und Überweisung je eine Stunde versetzt
         ids = self.erinnerungen_anlegen(z, r, kind, nr, self.notiz(r, kind, nr, ziel.name))
 
+        (z.get("entfernt") or {}).pop(key, None)      # neu erfasst nach früherem Entfernen
         z["rechnungen"][key] = {
             "kuerzel": kz, "kind": kind["tabelle"], "nr": nr, "zeile": frei,
             "datum": str(r["datum"] or ""), "ziel": str(r["ziel"] or ""), "betrag": r["betrag"],
@@ -836,9 +967,22 @@ class Beihilfe:
 
     # ------------------------------------------------------------ Erinnerungen → Excel
     def erinnerungen_abgleichen(self, z: dict) -> list[str]:
+        """Abgehakte Erinnerungen → Excel. Zwei Wege, damit nichts verloren geht:
+        1. über die gespeicherten Erinnerungs-IDs (schnell),
+        2. über ALLE Erinnerungen der Liste, erkannt an Titel/Notiz (Kind + Rechnungsnummer) – greift auch, wenn
+           der Zustand überschrieben wurde, eine ID nicht mehr passt oder die Erinnerung neu angelegt wurde.
+        Fehlt eine Rechnung im Zustand, die in Excel und in den Erinnerungen steht, wird sie wiederhergestellt."""
         from atlas.plattform import MAC
         if not MAC:                                   # Apple-Erinnerungen gibt es nur auf dem Mac
             return []
+        berichte = self._abgleich_ids(z)
+        try:
+            berichte += self._abgleich_liste(z)
+        except Exception as e:                         # der zweite Weg darf den ersten nie verhindern
+            self.c.audit.log("fehler", bereich="beihilfe_abgleich", text=f"{type(e).__name__}: {e}"[:300])
+        return berichte
+
+    def _abgleich_ids(self, z: dict) -> list[str]:
         ids = {}
         for key, r in z["rechnungen"].items():
             for art, rid in (r.get("erinnerungen") or {}).items():
@@ -855,22 +999,128 @@ class Beihilfe:
         fehlt = [rid for rid, v in (status or {}).items() if v is None]
         if fehlt:
             self.c.audit.log("fehler", bereich="beihilfe_erinnerungen",
-                             text=f"{len(fehlt)} Erinnerung(en) nicht gefunden", ids=fehlt[:5])
-        spalte = {"beihilfe": "G", "pkv": "J", "zahlung": "F"}
-        text = {"beihilfe": "Beihilfe-Antrag gestellt", "pkv": "PKV-Antrag gestellt", "zahlung": "Rechnung überwiesen"}
+                             text=f"{len(fehlt)} Erinnerung(en) nicht über die ID gefunden – Abgleich über den Titel",
+                             ids=fehlt[:5])
         aend, berichte = [], []
         for rid, done in (status or {}).items():
-            if not done:
+            if not done or rid not in ids:
                 continue
             key, art = ids[rid]
             r = z["rechnungen"][key]
             r.setdefault("erledigt", {})[art] = datetime.now().isoformat(timespec="minutes")
-            aend.append((f"{spalte[art]}{r['zeile']}", "t", AN))
-            berichte.append(f"{text[art]}: {r['kind']} {r['nr']}")
+            aend.append((f"{SPALTE[art]}{r['zeile']}", "t", AN))
+            berichte.append(f"{ART_TEXT[art]}: {r['kind']} {r['nr']}")
+            self._geprueft.add(rid)
+            self._geprueft.add(f"zelle:{SPALTE[art]}{r['zeile']}:{nr_norm(r['nr'])}")
         if aend:
             self.excel(z, aend, "abgehakte Erinnerungen")
             self.melden("Abgehakt und in Excel vermerkt: " + "; ".join(berichte) + ".")
         return berichte
+
+    @property
+    def _geprueft(self) -> set:
+        if not hasattr(self, "_geprueft_ids"):
+            self._geprueft_ids = set()
+        return self._geprueft_ids
+
+    def _abgleich_liste(self, z: dict) -> list[str]:
+        """Alle Erinnerungen der Liste gegen Excel und Zustand. Excel wird nur gelesen, wenn es etwas zu prüfen gibt
+        (eine neu abgehakte Erinnerung oder eine Rechnung, die im Zustand fehlt)."""
+        alle = jxa.run("Erinnerungen", ERINNERUNGEN_LISTE, self.cfg.get("liste", "Beihilfe & PKV")) or []
+        gruppen: dict[tuple, list] = {}
+        for e in alle:
+            d = erinnerung_deuten(e.get("titel", ""), e.get("notiz", ""))
+            if d:
+                gruppen.setdefault((d[1].strip().lower(), nr_norm(d[2])), []).append((d[0], e))
+        bekannt = {(str(r.get("kind") or "").strip().lower(), nr_norm(r.get("nr"))): key
+                   for key, r in z["rechnungen"].items()}
+        bekannt_nr = {}
+        for (k, n), key in bekannt.items():
+            bekannt_nr.setdefault(n, []).append(key)
+        juengst = (datetime.now() - timedelta(days=45)).isoformat()
+
+        def zum_zustand(g):
+            key = bekannt.get(g) or (bekannt_nr.get(g[1], [None])[0] if len(bekannt_nr.get(g[1], [])) == 1 else None)
+            return key
+
+        zu_pruefen = []
+        for g, liste in gruppen.items():
+            neu_erledigt = [e for _, e in liste if e.get("erledigt") and e["id"] not in self._geprueft]
+            fehlt = zum_zustand(g) is None and ("g:" + "|".join(g)) not in self._geprueft and any(
+                not e.get("erledigt") or str(e.get("am") or "") >= juengst for _, e in liste)
+            if neu_erledigt or fehlt:
+                zu_pruefen.append(g)
+        if not zu_pruefen:
+            return []
+        zeilen = self.excel_zeilen()
+        nach_nr: dict[str, list] = {}
+        for x in zeilen:
+            if x["nr"]:
+                nach_nr.setdefault(nr_norm(x["nr"]), []).append(x)
+        aend, berichte, wieder = [], [], []
+        jetzt = datetime.now().isoformat(timespec="minutes")
+        for g in zu_pruefen:
+            kind_l, n = g
+            liste = gruppen[g]
+            treffer = nach_nr.get(n, [])
+            if len(treffer) > 1:
+                treffer = [x for x in treffer if str(x["kind"] or "").strip().lower() == kind_l]
+            if len(treffer) != 1:                      # keine (eindeutige) Excel-Zeile: nichts raten
+                if len(treffer) > 1:
+                    self.melden(f"Rechnung {n} steht mehrfach in Excel – Erinnerung nicht zuordenbar, bitte prüfen.",
+                                f"abgleich_mehrdeutig:{n}")
+                self._geprueft.update(e["id"] for _, e in liste)
+                self._geprueft.add("g:" + "|".join(g))
+                continue
+            x = treffer[0]
+            key = zum_zustand(g)
+            if key is None and not any((z.get("entfernt") or {}).get(k) for k in z.get("entfernt") or {}
+                                       if nr_norm(k.split(":", 1)[-1]) == n):
+                key = self._wiederherstellen(z, x, liste)
+                if key:
+                    wieder.append(f"{x['kind']} {x['nr']}")
+            r = z["rechnungen"].get(key) if key else None
+            for art, e in liste:
+                if r is not None:
+                    r.setdefault("erinnerungen", {}).setdefault(art, e["id"])
+                if not e.get("erledigt"):
+                    continue
+                if r is not None and not (r.get("erledigt") or {}).get(art):
+                    r.setdefault("erledigt", {})[art] = jetzt
+                zelle = f"{SPALTE[art]}{x['zeile']}"
+                if not x[EXCEL_FELD[art]] and f"zelle:{zelle}:{n}" not in self._geprueft:
+                    self._geprueft.add(f"zelle:{zelle}:{n}")
+                    aend.append((zelle, "t", AN))
+                    berichte.append(f"{ART_TEXT[art]}: {x['kind']} {x['nr']}")
+                self._geprueft.add(e["id"])
+            self._geprueft.add("g:" + "|".join(g))
+        if wieder:
+            self.c.audit.log("beihilfe", text="Rechnung aus Excel und Erinnerungen wiederhergestellt: " + ", ".join(wieder))
+        if aend:
+            self.excel(z, aend, "abgehakte Erinnerungen (Abgleich)")
+            self.melden("Abgehakt und in Excel vermerkt: " + "; ".join(berichte) + ".")
+        return berichte
+
+    def _wiederherstellen(self, z: dict, x: dict, liste: list) -> str | None:
+        """Fehlenden Zustandseintrag aus Excel-Zeile + Erinnerungsnotizen neu aufbauen (alles lokal)."""
+        kz = next((k for k, v in self.kinder().items()
+                   if str(v.get("tabelle") or "").strip().lower() == str(x["kind"] or "").strip().lower()), None)
+        if not kz:
+            return None
+        notiz = next((e.get("notiz", "") for _, e in liste if e.get("notiz")), "")
+        datei = _notizfeld(notiz, "Datei").rsplit("/", 1)[-1]
+        key = f"{kz}:{x['nr']}"
+        z["rechnungen"][key] = {
+            "kuerzel": kz, "kind": x["kind"], "nr": str(x["nr"]), "zeile": x["zeile"],
+            "datum": str(x["datum"] or ""), "ziel": str(x["ziel"] or ""), "betrag": x["betrag"],
+            "empfaenger": _notizfeld(notiz, "Empfänger") or None, "iban": _notizfeld(notiz, "IBAN") or None,
+            "bic": _notizfeld(notiz, "BIC") or None, "behandlung": "", "bezahlt": bool(x["ueberwiesen"]),
+            "datei": datei, "erinnerungen": {art: e["id"] for art, e in liste},
+            "erledigt": {art: datetime.now().isoformat(timespec="minutes")
+                         for art, f in EXCEL_FELD.items() if x[f]},
+            "probleme": [], "erfasst": datetime.now().isoformat(timespec="seconds"),
+            "wiederhergestellt": datetime.now().isoformat(timespec="seconds")}
+        return key
 
     # ------------------------------------------------------------ Briefing
     def briefing_zeilen(self) -> list[str]:
@@ -1021,6 +1271,7 @@ class Beihilfe:
             if r:
                 geloescht = self.erinnerungen_loeschen(list((r.get("erinnerungen") or {}).values()))
                 z["rechnungen"].pop(key)
+                z.setdefault("entfernt", {})[key] = datetime.now().isoformat(timespec="seconds")
                 for v in z["dateien"].values():
                     if v.get("rechnung") == f"{r['kuerzel']} {r['nr']}":
                         v.pop("rechnung", None)
@@ -1058,7 +1309,7 @@ class Beihilfe:
                     continue
                 neu = self._reminders_stand()
                 faellig = (neu and neu != stand) or (not neu and time.time() - letzter_abgleich > 60)
-                if faellig and self._offene_erinnerungen():
+                if faellig:
                     stand, letzter_abgleich = neu, time.time()
                     time.sleep(2)                       # Sync der Erinnerungen abschließen lassen
                     with self.lock:
