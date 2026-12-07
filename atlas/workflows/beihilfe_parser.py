@@ -504,3 +504,78 @@ def pkv_abrechnung(text: str, kinder_namen: dict) -> dict:
     abschliessen()
     aus = re.search(rf"Auszahlungsbetrag ({BETRAG})", flach) or re.search(rf"überweisen heute ({BETRAG})", flach)
     return {"art": "pkv", "datum": bdatum, "belege": belege, "summe": betrag(aus.group(1)) if aus else None}
+
+
+# ------------------------------------------------------------------ Arztrechnung am Inhalt erkennen
+# Nicht der Dateiname entscheidet, sondern das Dokument: Ist es eine (Privat-)Rechnung für eine ärztliche,
+# zahnärztliche oder therapeutische Leistung – und für welches Kind? Erst feste Merkmale (GOÄ/GOZ, Ziffern,
+# Patient …), bei Unsicherheit das LOKALE Modell. Der Text verlässt den Mac nie.
+RE_RECHNUNGSWORT = re.compile(r"\b(privat)?(rechnung|liquidation|honorarrechnung|arztrechnung|zahnarztrechnung|"
+                              r"rechnungs-?nr|rechnungsnummer|rechnungsdatum)\b", re.I)
+MED_MERKMALE = [
+    (r"\bgo[äa]\b|gebührenordnung für (zahn)?ärzte", 3), (r"\bgoz\b", 3), (r"\bgebüh\w* ?nr\b|\bgo-?nr\b|\bziffer\b", 2),
+    (r"steigerungs-?faktor|\bfaktor\b", 1), (r"\bpatient(in)?\b|behandelte person|versicherte person", 2),
+    (r"\bdiagnose\b|\bicd\b", 2), (r"\bbehandlung\w*|\buntersuchung\w*|\bberatung\b|\bkonsultation\b", 1),
+    (r"\barzt\b|ärzt|\bpraxis\b|\bdr\.\s*med\b|zahnarzt|kieferorthopä|kinderarzt|kinder- und jugend|"
+     r"facharzt|klinik|krankenhaus|\blabor\b|laborleistung", 1),
+    (r"physiotherap|ergotherap|logopäd|heilpraktiker|heilmittel|osteopath|psychotherap", 2),
+    (r"abrechnungsstelle|pvs\b|privatärztliche verrechnung|medas|unimed|dr\. ?meindl|zahnärztliche abrechnung", 2),
+    (r"leistungszeitraum|behandlungsdatum|behandlungszeitraum", 1),
+]
+
+
+def _kind_im_text(text: str, kinder: dict) -> str | None:
+    """Kürzel des Kindes, für das die Rechnung ist: voller Name > Vorname in Patientenzeile > Vorname allein."""
+    t = " ".join(text.split())
+    gefunden = {}
+    for kz, k in (kinder or {}).items():
+        voll = str(k.get("name") or "").strip()
+        vor = (voll.split() or [str(k.get("tabelle") or "")])[0] if voll else str(k.get("tabelle") or "")
+        tab = str(k.get("tabelle") or "").strip()
+        punkte = 0
+        if voll and re.search(r"\b" + r"\s+".join(map(re.escape, voll.split())) + r"\b", t, re.I):
+            punkte += 5
+        for n in {vor, tab} - {""}:
+            if re.search(r"(patient(in)?|behandelte person|versicherte person|für|name)\W{0,15}" + re.escape(n) + r"\b", t, re.I):
+                punkte += 3
+            elif re.search(r"\b" + re.escape(n) + r"\b", t, re.I):
+                punkte += 1
+        if punkte:
+            gefunden[str(kz).upper()] = punkte
+    if not gefunden:
+        return None
+    beste = sorted(gefunden.items(), key=lambda x: -x[1])
+    if len(beste) > 1 and beste[0][1] == beste[1][1]:
+        return None                                    # beide Kinder gleich stark genannt: nicht raten
+    return beste[0][0]
+
+
+def arztrechnung(text: str, kinder: dict, lokal=None) -> dict | None:
+    """{"kind": Kürzel oder None, "sicher": bool, "grund": …} – oder None, wenn es keine Arztrechnung ist."""
+    t = (text or "").lower()
+    if len(t.strip()) < 80 or art(text):              # zu wenig Text; Bescheide sind keine Rechnungen
+        return None
+    if re.search(r"leistungsabrechnung|erstattungsbetrag|beihilfebescheid|festsetzung", t):
+        return None
+    punkte = sum(g for rx, g in MED_MERKMALE if re.search(rx, t, re.I))
+    rechnungswort = bool(RE_RECHNUNGSWORT.search(text))
+    if rechnungswort and punkte >= 4:
+        return {"kind": _kind_im_text(text, kinder), "sicher": True, "grund": f"Merkmale {punkte}"}
+    if not rechnungswort or punkte < 1 or not lokal:
+        return None
+    # Grenzfall: das lokale Modell fragen (nur ja/nein und für wen – keine Diagnosen)
+    from atlas.hilfen import lokal_json
+    namen = ", ".join(str(k.get("tabelle") or k.get("name") or kz) for kz, k in (kinder or {}).items())
+    j = lokal_json(lokal, "Du ordnest Dokumente ein und antwortest nur mit JSON.",
+                   "Ist dieses Dokument eine Rechnung für eine ärztliche, zahnärztliche, therapeutische oder "
+                   "Labor-Leistung (keine Versicherungsabrechnung, kein Bescheid, keine Werbung)? Für welche Person? "
+                   f"Bekannte Kinder: {namen}. Antworte als JSON: "
+                   '{"arztrechnung": true/false, "patient": "Vorname oder leer"}\n\n' + (text or "")[:4000], 120)
+    if not j or not j.get("arztrechnung"):
+        return None
+    kind = _kind_im_text(text, kinder)
+    if not kind and j.get("patient"):
+        p = str(j["patient"]).strip().lower()
+        kind = next((str(kz).upper() for kz, k in (kinder or {}).items()
+                     if p and (p == str(k.get("tabelle") or "").lower() or p in str(k.get("name") or "").lower())), None)
+    return {"kind": kind, "sicher": False, "grund": "lokales Modell"}

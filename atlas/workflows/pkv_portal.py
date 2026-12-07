@@ -29,7 +29,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from atlas.keystore import get_secret
-from atlas.paths import LOCAL_DIR
+from atlas.paths import HOST, LOCAL_DIR
 from atlas.tools import S, Tool, ToolError
 
 ORDNER = LOCAL_DIR / "pkv_portal"                 # lokal (nicht iCloud): Rezept, Browserprofil, Fehlerbilder
@@ -1800,19 +1800,85 @@ class PkvPortal:
         Sammelzeit (weitere Scans derselben Runde kommen in denselben Antrag) selbst ein."""
         self._neu_seit = time.time()
 
+    # ------------------------------------------------------------ Welcher Mac reicht ein?
+    # Das Einlernen (Rezept, Browserprofil) und der Portalzugang (Schlüsselbund) liegen bewusst nur auf dem Mac, auf
+    # dem eingelernt wurde. Erfasst ein ANDERER Mac eine neue Rechnung, übernimmt der eingelernte Mac die Einreichung,
+    # sobald er läuft – der andere Mac fordert nicht zum erneuten Einlernen auf. Gemeinsam gespeichert (iCloud) wird nur,
+    # AUF WELCHEM Mac eingelernt ist – nie das Rezept oder Zugangsdaten.
+    def macs(self) -> dict:
+        try:
+            return dict(self.bh.zustand().get("pkv_portal", {}).get("eingelernt_auf") or {})
+        except Exception:
+            return {}
+
+    def eingelernt_vermerken(self) -> None:
+        hat = {"einreichen": bool(self.rezept()), "postfach": bool(self.postfach_rezept())}
+        m = self.macs()
+        alt = m.get(HOST) or {}
+        if {k: alt.get(k, False) for k in hat} == hat and (any(hat.values()) or HOST not in m):
+            return
+        try:
+            with self.bh.lock:
+                z = self.bh.zustand()
+                e = z.setdefault("pkv_portal", {}).setdefault("eingelernt_auf", {})
+                if any(hat.values()):
+                    e[HOST] = {**hat, "seit": e.get(HOST, {}).get("seit") or date.today().isoformat()}
+                else:
+                    e.pop(HOST, None)
+                self.bh.speichern(z)
+        except Exception as ex:
+            self.c.audit.log("fehler", bereich="pkv_mac_vermerk", text=str(ex)[:200])
+
+    def anderer_mac(self, art: str = "einreichen") -> str:
+        """Name eines anderen Macs, auf dem eingelernt ist ('' = keiner)."""
+        return next((h.replace("-", " ") for h, v in self.macs().items() if h != HOST and v.get(art)), "")
+
+    def zustaendig(self, art: str = "einreichen") -> bool:
+        """Darf DIESER Mac den Ablauf ausführen? Eingelernter Mac: ja (bei mehreren der wachhabende).
+        Nicht eingelernter Mac: nur, wenn nirgends eingelernt ist (dann darf er ans Einlernen erinnern)."""
+        hier = bool(self.rezept() if art == "einreichen" else self.postfach_rezept())
+        leader = bool(getattr(self.c.proaktiv, "leader", False))
+        if hier:
+            return leader or not self.anderer_mac(art)
+        return leader and not self.anderer_mac(art)
+
+    def _neu_erfasst(self) -> list[str]:
+        """Rechnungen, die irgendein Mac erfasst hat, die noch nicht beantragt und noch nicht „sofort“ versucht sind."""
+        z = self.bh.zustand()
+        versucht = set((z.get("pkv_portal") or {}).get("sofort_versucht") or [])
+        grenze = datetime.now() - timedelta(seconds=int(self.cfg.get("sammeln_s", 180)))
+        offen = {b["key"] for belege in self.offen().values() for b in belege}
+        out = []
+        for key, r in z["rechnungen"].items():
+            try:
+                erfasst = datetime.fromisoformat(r.get("erfasst") or "")
+            except ValueError:
+                continue
+            if key in offen and key not in versucht and erfasst <= grenze and erfasst >= datetime.now() - timedelta(days=14):
+                out.append(key)
+        return out
+
     def faellig(self) -> None:
-        """Sofort nach neuen Rechnungen (Einstellung „sofort“) bzw. einmal täglich zur PKV-Zeit: mit Befugnis oder
-        „sofort“ selbst einreichen, sonst Bescheid geben."""
+        """Sofort nach neuen Rechnungen (Einstellung „sofort“, auch wenn ein anderer Mac sie erfasst hat) bzw. einmal
+        täglich zur PKV-Zeit: mit Befugnis oder „sofort“ selbst einreichen, sonst Bescheid geben."""
         if self.laeuft:
             return
         if self.cfg.get("sofort") and self._neu_seit and time.time() - self._neu_seit >= int(self.cfg.get("sammeln_s", 180)):
             self._neu_seit = 0.0
-            if not self.rezept():
+            if not self.rezept() and not self.anderer_mac():
                 self.melden("Neue Rechnung erfasst – die PKV-Einreichung ist aber noch nicht eingelernt. "
                             "Sag einmal „Lerne die PKV-Einreichung“, danach stelle ich jeden Antrag selbst.", "pkv_sofort_ohne_rezept")
                 return
-            if self.offen():
-                self.c.audit.log("pkv_portal", aktion="sofort", grund="neue Rechnung, Einstellung pkv_portal.sofort")
+        if self.cfg.get("sofort") and self.rezept():
+            neu = self._neu_erfasst()
+            if neu:
+                with self.bh.lock:
+                    z = self.bh.zustand()
+                    pp = z.setdefault("pkv_portal", {})
+                    pp["sofort_versucht"] = (list(pp.get("sofort_versucht") or []) + neu)[-200:]
+                    self.bh.speichern(z)
+                self.c.audit.log("pkv_portal", aktion="sofort", grund="neue Rechnung, Einstellung pkv_portal.sofort",
+                                 anzahl=len(neu))
                 self.einreichen(selbststaendig=True)
                 return
         if not self.rezept():
@@ -1842,11 +1908,13 @@ class PkvPortal:
     def schleife(self, stop: threading.Event) -> None:
         while not stop.wait(60):
             try:
-                if getattr(self.c.proaktiv, "leader", False):
+                self.eingelernt_vermerken()
+                if self.zustaendig("einreichen"):
                     self.faellig()
-                    if self.cfg.get("postfach") and time.time() - self._pf_letzt >= int(self.cfg.get("postfach_min", 5)) * 60:
-                        self._pf_letzt = time.time()
-                        self.postfach_pruefen()
+                if self.cfg.get("postfach") and self.zustaendig("postfach") \
+                        and time.time() - self._pf_letzt >= int(self.cfg.get("postfach_min", 5)) * 60:
+                    self._pf_letzt = time.time()
+                    self.postfach_pruefen()
             except Exception as e:
                 self.c.audit.log("fehler", bereich="pkv_portal", text=str(e)[:300])
 

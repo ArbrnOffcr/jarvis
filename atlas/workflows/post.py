@@ -609,10 +609,11 @@ class Post:
             z = self.zustand()
             schon = {e["datei"] for e in z["offen"].values()}
             beiseite = {e["datei"]: k for k, e in (z.get("beiseite") or {}).items()}
-            from atlas.workflows.beihilfe import DATEITYPEN, RE_RECHNUNG
+            from atlas.workflows.beihilfe import DATEITYPEN, rechnung_erkennen
+            kinder = self.c.beihilfe.kinder() if getattr(self.c, "beihilfe", None) else {}
             neu = [f for f in sorted(ein.rglob("*"), key=lambda p: p.name)
                    if f.is_file() and f.suffix.lower() in DATEITYPEN and not f.name.startswith(".")
-                   and not RE_RECHNUNG.match(f.name) and str(f) not in schon]
+                   and not rechnung_erkennen(f.name, kinder) and str(f) not in schon]
             with self.lock:                              # „nicht abgelegte“ wieder vorlegen (ohne neu zu lesen)
                 z = self.zustand()
                 for f in list(neu):
@@ -642,6 +643,13 @@ class Post:
                         text = "\n".join(t for _, t in extract(f, ocr=True))
                     except Exception:
                         text = ""
+                    try:                                 # Arztrechnungen gehören dem Beihilfe-Ablauf
+                        from atlas.workflows import beihilfe_parser as BP
+                        if BP.arztrechnung(text, self.c.beihilfe.kinder()):
+                            self._aufr["fertig"] += 1
+                            continue
+                    except Exception:
+                        pass
                     a = self.analysieren(text, f.name)
                     if not text.strip():
                         a["betreff"] = a["betreff"] or "Scan ohne erkennbaren Text"

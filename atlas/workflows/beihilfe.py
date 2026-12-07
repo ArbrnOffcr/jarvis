@@ -29,6 +29,21 @@ from atlas.workflows import beihilfe_parser as P
 ZUSTAND = "beihilfe.json"
 AN, AUS = "☑", "☐"
 RE_RECHNUNG = re.compile(r"^\[(?P<k>[A-Za-zÄÖÜäöü]{2,5})\]\s*(?P<j>\d{4})_(?P<m>\d{2})\s*-\s*(?P<nr>.+?)\.(pdf|jpe?g|png|heic)$", re.I)
+# Locker: „[LGU] 9005562650.pdf“, „[LGU] 2026_12_18 - 9005562650.pdf“, „[LGU] 2026_12 9005562650.pdf“ – Kürzel vorn genügt
+# (gilt nur für bekannte Kinder-Kürzel; die Rechnungsnummer darf auch fehlen, dann kommt sie aus dem Dokument)
+RE_RECHNUNG_LOCKER = re.compile(r"^\[(?P<k>[A-Za-zÄÖÜäöü]{2,5})\]\s*(?:(?P<j>\d{4})[_.-](?P<m>\d{2})(?:[_.-]\d{2})?\s*(?:[-–]\s*)?)?"
+                                r"(?P<nr>.*?)\s*\.(pdf|jpe?g|png|heic)$", re.I)
+
+
+def rechnung_erkennen(name: str, kinder: dict):
+    """Ist die Datei eine Arztrechnung eines Kindes? Streng nach Namensschema – oder locker mit bekanntem Kürzel."""
+    m = RE_RECHNUNG.match(name)
+    if m:
+        return m
+    m = RE_RECHNUNG_LOCKER.match(name)
+    if m and m.group("k").upper() in {str(k).upper() for k in (kinder or {})}:
+        return m
+    return None
 DATEITYPEN = {".pdf", ".jpg", ".jpeg", ".png", ".heic"}
 
 EXCEL_SKRIPT = r'''
@@ -356,6 +371,56 @@ class Beihilfe:
         return t if t > datetime.now() + timedelta(minutes=15) else datetime.now() + timedelta(minutes=30)
 
     # ------------------------------------------------------------ Hauptlauf
+    def pruefen_auftrag(self, datei: str = "", kind: str = "", rechnungsnummer: str = "") -> dict:
+        """Auf Zuruf prüfen. Mit 'datei': genau diese Datei im Scan-Ordner (erneut) verarbeiten – auch wenn sie
+        früher schon als Post oder „nicht zuständig“ eingeordnet wurde. Ohne Ergebnis: sagen, was im Ordner liegt."""
+        ein = self.eingang()
+        if datei and ein:
+            such = datei.strip().rsplit("/", 1)[-1].lower()
+            treffer = [f for f in ein.rglob("*") if f.is_file() and not f.name.startswith(".")
+                       and (f.name.lower() == such or such in f.name.lower())]
+            if not treffer:
+                raise ToolError(f"„{datei}“ liegt nicht im Genius-Scan-Ordner.")
+            kz = ""
+            if kind:                                     # „ist für Lia“ → Kürzel
+                kind_n = kind.strip().lower()
+                kz = next((str(k).upper() for k, v in self.kinder().items() if kind_n in (str(k).lower(),
+                           str(v.get("tabelle") or "").lower()) or kind_n in str(v.get("name") or "").lower().split()), "")
+                if not kz:
+                    raise ToolError(f"„{kind}“ ist keines der eingetragenen Kinder.")
+            with self.lock:
+                z = self.zustand()
+                for f in treffer:
+                    if kz:
+                        z.setdefault("kind_vorgabe", {})[f.name] = kz
+                    if rechnungsnummer.strip():
+                        z.setdefault("nr_vorgabe", {})[f.name] = rechnungsnummer.strip()
+                    for k in [k for k in z["dateien"] if k.split(":", 1)[1] == f.name
+                              and (z["dateien"][k].get("ergebnis") != "verarbeitet" or kz or rechnungsnummer)]:
+                        del z["dateien"][k]
+                    for s in [s for s in z.get("bekannt", {}) if s.split(":", 1)[0].rsplit("/", 1)[-1] == f.name]:
+                        del z["bekannt"][s]
+                    for k in [k for k in (z.get("fehler_gemeldet") or {}) if k.startswith(f.name + ":")]:
+                        del z["fehler_gemeldet"][k]
+                self.speichern(z)
+        ergebnis = self.lauf(sofort=True)
+        if ergebnis:
+            return {"ergebnis": ergebnis}
+        offen = []
+        if ein:                                          # nichts verarbeitet: zeigen, was im Ordner liegt und warum
+            z = self.zustand()
+            stand = {k.split(":", 1)[1]: v.get("ergebnis") for k, v in z["dateien"].items()}
+            for f in sorted(ein.rglob("*")):
+                if f.is_file() and f.suffix.lower() in DATEITYPEN and not f.name.startswith("."):
+                    offen.append({"datei": f.name, "stand": {"post": "als Brief erkannt (Posteingang)",
+                                  "ignoriert": "nicht als Rechnung/Bescheid erkannt", "verarbeitet": "schon verarbeitet",
+                                  "kind_unklar": "Arztrechnung – unklar, für welches Kind",
+                                  "ohne_nr": "Arztrechnung – keine Rechnungsnummer gefunden",
+                                  "doppelt": "doppelt"}.get(stand.get(f.name), "noch nicht gelesen")})
+        return {"ergebnis": ["Nichts Neues verarbeitet."], "im_scan_ordner": offen[:20],
+                "hinweis": "Rechnungen erkennt JARVIS am Inhalt (Arzt, Leistungen, Patient). Eine bestimmte Datei neu "
+                           "verarbeiten: beihilfe_pruefen mit datei=<Dateiname>, bei Bedarf mit kind bzw. rechnungsnummer."}
+
     def lauf(self, sofort: bool = False) -> list[str]:
         """Ein Durchgang: neue Dateien, abgehakte Erinnerungen, Excel nachholen."""
         if not self.aktiv:
@@ -370,7 +435,25 @@ class Beihilfe:
                 self.melden("Den Genius-Scan-Ordner finde ich nicht. Bitte in config.yaml unter "
                             "beihilfe → eingang den Pfad eintragen.", "kein_eingang")
             else:
-                dateien = sorted(ein.rglob("*"), key=lambda p: (0 if RE_RECHNUNG.match(p.name) else 1, p.name))
+                kinder = self.kinder()
+                dateien = sorted(ein.rglob("*"), key=lambda p: (0 if rechnung_erkennen(p.name, kinder) else 1, p.name))
+                # einmalig: Scans im Ordner, die früher als Brief/„nicht zuständig“ eingeordnet wurden, nach INHALT
+                # neu prüfen – ist es eine Arztrechnung, wird sie jetzt als Rechnung verarbeitet
+                if not z.get("rechnungsinhalt_v3"):
+                    stand = {k.split(":", 1)[1]: k for k, v in z["dateien"].items() if v.get("ergebnis") in ("post", "ignoriert")}
+                    for f in dateien:
+                        k = stand.get(f.name)
+                        if not k or f.suffix.lower() not in DATEITYPEN:
+                            continue
+                        try:
+                            text = "\n".join(t for _, t in extract(f, ocr=True))
+                        except Exception:
+                            continue
+                        if P.arztrechnung(text, kinder) or (rechnung_erkennen(f.name, kinder) and len(text.strip()) < 80):
+                            del z["dateien"][k]
+                            for s in [s for s in z.get("bekannt", {}) if s.split(":", 1)[0].rsplit("/", 1)[-1] == f.name]:
+                                del z["bekannt"][s]
+                    z["rechnungsinhalt_v3"] = True
                 # Schon erledigte Dateien (Name, Größe, Änderungszeit) nicht jedes Mal neu lesen: Liegen sie nur noch
                 # als iCloud-Platzhalter vor, löste das Lesen sonst bei jedem Durchgang einen Download aus – und
                 # bei langsamem iCloud „[Errno 60] Operation timed out“ für Dateien, die längst verarbeitet sind.
@@ -450,65 +533,85 @@ class Beihilfe:
         schluessel = f"{h}:{f.name}"
         if schluessel in z["dateien"]:
             return None
-        m = RE_RECHNUNG.match(f.name)
-        if m and len(re.sub(r"[^A-Za-z0-9]", "", m.group("nr"))) < 3:
-            # z. B. „[EHU] 2026_10 - .pdf“: Genius Scan exportiert noch oder die Nummer fehlt.
-            # Nicht verarbeiten und nicht als erledigt merken – nach dem Umbenennen geht es weiter.
-            self.melden(f"„{f.name}“ hat keine Rechnungsnummer im Namen – ich warte, bis die Datei "
-                        f"„[Kürzel] Jahr_Monat - Rechnungsnummer“ heißt.", f"ohne_nr:{f.name}")
-            return None
-        frueher_r = next((v for k, v in z["dateien"].items()
-                          if k.startswith(h + ":") and v.get("rechnung")), None) if m else None
-        if frueher_r:                                  # gleiche Datei, anderer Name
-            ziel = self.pfad("rechnungsarchiv")
-            gleich = next((p for p in (ziel.iterdir() if ziel and ziel.exists() else [])
-                           if p.is_file() and p.stat().st_size == f.stat().st_size and p.read_bytes() == f.read_bytes()), None)
-            if gleich:
-                f.unlink()
-            bericht = (f"Diese Rechnung ist schon erfasst ({frueher_r['rechnung']}) – keine neuen Einträge."
-                       + (f" Die doppelte Datei habe ich entfernt, das Original liegt als „{gleich.name}“ im Archiv." if gleich else ""))
-            self.melden(bericht)
-            z["dateien"][schluessel] = {"zeit": datetime.now().isoformat(timespec="seconds"), "ergebnis": "doppelt"}
+        jetzt = datetime.now().isoformat(timespec="seconds")
+        try:
+            text = "\n".join(t for _, t in extract(f, ocr=True))
+        except Exception:
+            text = ""                                  # kein lesbares Dokument
+        kinder = self.kinder()
+        # Das DOKUMENT entscheidet: Bescheid? Arztrechnung – und für welches Kind? Der Dateiname ist nur noch Hinweis
+        # (Kürzel [LGU]/[EHU], Rechnungsnummer) bzw. Ersatz, wenn sich der Text gar nicht lesen lässt.
+        hinweis = rechnung_erkennen(f.name, kinder)
+        art = P.art(text) or P.art_aus_name(f.name)
+        ar = None if art else P.arztrechnung(text, kinder, self.c.providers.get("lokal"))
+        if ar is None and hinweis and len(text.strip()) < 80:
+            ar = {"kind": hinweis.group("k").upper(), "sicher": False, "grund": "Dateiname (Text nicht lesbar)"}
+        if ar:
+            vorgabe = (z.get("kind_vorgabe") or {}).pop(f.name, None)
+            kz = vorgabe or ar.get("kind") or (hinweis.group("k").upper() if hinweis else None)
+            if not kz:
+                namen = " oder ".join(str(k.get("tabelle") or kk) for kk, k in kinder.items())
+                self.melden(f"„{f.name}“ ist eine Arztrechnung, aber ich erkenne nicht, für wen ({namen}). Sag mir z. B. "
+                            f"„Die Rechnung {f.stem} ist für {next(iter(kinder.values()), {}).get('tabelle', 'Lia')}“.",
+                            f"kind_unklar:{f.name}")
+                z["dateien"][schluessel] = {"zeit": jetzt, "ergebnis": "kind_unklar"}
+                return None
+            frueher_r = next((v for k, v in z["dateien"].items() if k.startswith(h + ":") and v.get("rechnung")), None)
+            if frueher_r:                              # gleiche Datei, anderer Name
+                ziel = self.pfad("rechnungsarchiv")
+                gleich = next((p for p in (ziel.iterdir() if ziel and ziel.exists() else [])
+                               if p.is_file() and p.stat().st_size == f.stat().st_size and p.read_bytes() == f.read_bytes()), None)
+                if gleich:
+                    f.unlink()
+                bericht = (f"Diese Rechnung ist schon erfasst ({frueher_r['rechnung']}) – keine neuen Einträge."
+                           + (f" Die doppelte Datei habe ich entfernt, das Original liegt als „{gleich.name}“ im Archiv." if gleich else ""))
+                self.melden(bericht)
+                z["dateien"][schluessel] = {"zeit": jetzt, "ergebnis": "doppelt"}
+                return bericht
+            nr_name = (z.get("nr_vorgabe") or {}).pop(f.name, None) or ((hinweis.group("nr") or "").strip() if hinweis else "")
+            if len(re.sub(r"[^A-Za-z0-9]", "", nr_name)) < 3:
+                nr_name = ""
+            self._letzte_rechnung = ""
+            bericht = self.rechnung(f, kz, nr_name, z, text)
+            z["dateien"][schluessel] = {"zeit": jetzt, "ergebnis": "verarbeitet" if bericht else "ohne_nr"}
+            if bericht and self._letzte_rechnung:
+                z["dateien"][schluessel]["rechnung"] = self._letzte_rechnung
             return bericht
-        if m:
-            bericht = self.rechnung(f, m, z)
-        else:
-            try:
-                text = "\n".join(t for _, t in extract(f, ocr=True))
-            except Exception:
-                text = ""                              # kein lesbares Dokument – gehört nicht zu uns
-            art = P.art(text) or P.art_aus_name(f.name)     # Inhalt oder Dateiname („Beihilfebescheid“, „Erstattung PKV“)
-            frueher = next((v for k, v in z["dateien"].items()
-                            if k.startswith(h + ":") and v.get("ergebnis") == "verarbeitet"), None)
-            if art and frueher:                        # gleicher Bescheid, nur anders benannt
-                bericht = self.doppelt(f, art, frueher)
-            elif art:
-                bericht = self.bescheid(f, text, art, z)
-            else:                                      # alles andere ist Briefpost → Posteingang
-                post = getattr(self.c, "post", None)
-                bericht = post.brief(f, text) if post and post.aktiv else None
-                if bericht:
-                    z["dateien"][schluessel] = {"zeit": datetime.now().isoformat(timespec="seconds"),
-                                                "ergebnis": "post"}
-                    return bericht
-        z["dateien"][schluessel] = {"zeit": datetime.now().isoformat(timespec="seconds"),
-                                    "ergebnis": "verarbeitet" if bericht else "ignoriert"}
-        if m and bericht:
-            z["dateien"][schluessel]["rechnung"] = f"{m.group('k').upper()} {m.group('nr').strip()}"
+        frueher = next((v for k, v in z["dateien"].items()
+                        if k.startswith(h + ":") and v.get("ergebnis") == "verarbeitet"), None)
+        if art and frueher:                            # gleicher Bescheid, nur anders benannt
+            bericht = self.doppelt(f, art, frueher)
+        elif art:
+            bericht = self.bescheid(f, text, art, z)
+        else:                                          # alles andere ist Briefpost → Posteingang
+            post = getattr(self.c, "post", None)
+            bericht = post.brief(f, text) if post and post.aktiv else None
+            if bericht:
+                z["dateien"][schluessel] = {"zeit": jetzt, "ergebnis": "post"}
+                return bericht
+        z["dateien"][schluessel] = {"zeit": jetzt, "ergebnis": "verarbeitet" if bericht else "ignoriert"}
         return bericht
 
     # ------------------------------------------------------------ Rechnung
-    def rechnung(self, f: Path, m, z: dict) -> str | None:
-        kz = m.group("k").upper()
+    def rechnung(self, f: Path, kz: str, nr_name: str, z: dict, text: str | None = None) -> str | None:
+        """kz: Kürzel des Kindes (aus dem Dokument erkannt), nr_name: Rechnungsnummer aus dem Dateinamen (optional)."""
+        kz = (kz or "").upper()
         kind = self.kinder().get(kz)
         if not kind:
             self.melden(f"Rechnung „{f.name}“: Das Kürzel [{kz}] kenne ich nicht. Bitte in config.yaml "
                         f"unter beihilfe → kinder ergänzen.", f"kuerzel:{kz}:{f.name}")
             return None
-        nr = m.group("nr").strip()
-        key = f"{kz}:{P.norm_nr(nr)}"
-        text = "\n".join(t for _, t in extract(f, ocr=True))
+        if text is None:
+            text = "\n".join(t for _, t in extract(f, ocr=True))
         r = P.rechnung(text, self.c.providers.get("lokal"), pfad=f, ausschluss=self.ausschluss())
+        nr = (nr_name or r.get("nummer") or "").strip()
+        if len(re.sub(r"[^A-Za-z0-9]", "", nr)) < 3:
+            self.melden(f"„{f.name}“ ist eine Arztrechnung ({kind['tabelle']}), aber ich finde keine Rechnungsnummer. "
+                        f"Sag mir z. B. „Die Rechnungsnummer von {f.stem} ist …“ oder setze sie in den Dateinamen.",
+                        f"ohne_nr:{f.name}")
+            return None
+        self._letzte_rechnung = f"{kz} {nr}"
+        key = f"{kz}:{P.norm_nr(nr)}"
         # Gleiche Rechnung unter anderem Namen? (Rechnungsnummer einer erfassten Rechnung steht im Text)
         flach = P.norm_nr(text)
         for k2, alt in z["rechnungen"].items():
@@ -980,8 +1083,14 @@ def tools(core) -> list[Tool]:
              "noch zu stellen sind, auf welche Bescheide gewartet wird, noch ausstehender Betrag.",
              "beihilfe.lesen", w.status),
         Tool("beihilfe_pruefen",
-             "Genius-Scan-Ordner sofort auf neue Rechnungen und Bescheide prüfen und verarbeiten.",
-             "beihilfe.verarbeiten", lambda: {"ergebnis": w.lauf(sofort=True) or ["Nichts Neues gefunden."]}),
+             "Genius-Scan-Ordner sofort prüfen: JARVIS liest jedes neue Dokument lokal und erkennt am Inhalt, ob es eine "
+             "Arztrechnung ist (und für welches Kind) oder ein Bescheid, und verarbeitet es. Nennt Richard eine bestimmte "
+             "Datei, ihren Namen in 'datei' angeben; sagt er, für welches Kind sie ist oder welche Rechnungsnummer sie hat, "
+             "'kind' bzw. 'rechnungsnummer' mitgeben. Arztrechnungen nie mit datei_lesen öffnen – nur lokal.",
+             "beihilfe.verarbeiten", w.pruefen_auftrag,
+             {"datei": S("Dateiname im Genius-Scan-Ordner, optional (Teil genügt)"),
+              "kind": S("Vorname oder Kürzel des Kindes, optional"),
+              "rechnungsnummer": S("Rechnungsnummer, optional")}),
         Tool("beihilfe_rechnung_ergaenzen",
              "Fehlende oder falsch erkannte Angaben einer Rechnung in der Beihilfe-Tabelle korrigieren.",
              "beihilfe.schreiben", w.ergaenzen,
